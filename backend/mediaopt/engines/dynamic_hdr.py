@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import math
 import os
 import subprocess
 import sys
@@ -21,7 +22,7 @@ from pathlib import Path
 from . import find_executable, handbrake, subsync
 from .ffprobe import MediaInfo
 
-TOOLS = ("dovi_tool", "hdr10plus_tool", "mkvmerge")
+TOOLS = ("dovi_tool", "hdr10plus_tool", "mkvmerge", "mkvpropedit")
 _HOURS = 4 * 3600
 _HIDDEN: dict = {"creationflags": 0x08000000} if sys.platform == "win32" else {}  # CREATE_NO_WINDOW
 _QUIET: dict = {"creationflags": 0x08004000} if sys.platform == "win32" \
@@ -56,7 +57,7 @@ def read(path: str, ffprobe_path: str | None = None, at: float = 0) -> Dynamic:
     if not exe:
         raise DynamicHdrError("ffprobe not found")
     try:
-        r = subprocess.run([exe, "-v", "error", "-of", "json", "-select_streams", "v:0",
+        r = subprocess.run([exe, "-v", "error", "-of", "json", "-select_streams", "V:0",
                             "-read_intervals", f"{at:.0f}%+#5", "-show_streams", "-show_frames", path],
                            capture_output=True, timeout=120, check=False, **_HIDDEN)
         d = json.loads(r.stdout.decode("utf-8", errors="replace") or "{}")
@@ -172,8 +173,8 @@ class Extraction:
                 readers.append(self._start(cmd, logs[-1], stdin=subprocess.PIPE, stdout=logs[-1]))
             logs.append((self.folder / "ffmpeg.log").open("w+b"))
             src = self._start([self.ffmpeg, "-hide_banner", "-nostdin", "-v", "error", "-i", self.source, "-map",
-                               "0:v:0", "-c", "copy", "-bsf:v", "hevc_mp4toannexb", "-f", "hevc", "-",
-                               "-map", "0:v:0", "-c", "copy", "-f", "framecrc", "-y", str(self.folder / "frames.txt")],
+                               "0:V:0", "-c", "copy", "-bsf:v", "hevc_mp4toannexb", "-f", "hevc", "-",
+                               "-map", "0:V:0", "-c", "copy", "-f", "framecrc", "-y", str(self.folder / "frames.txt")],
                               logs[-1], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE)
             broken = False
             while not broken and not self._stop.is_set() and (chunk := src.stdout.read(1 << 20)):
@@ -209,7 +210,10 @@ class Extraction:
                 if line.startswith("#tb"):
                     unit = 1000 * float(Fraction(line.split(":")[1].strip()))
                 elif not line.startswith("#"):
-                    out.append(int(line.split(",")[2]) * unit)
+                    try:
+                        out.append(int(line.split(",")[2]) * unit)
+                    except (ValueError, IndexError) as e:
+                        raise DynamicHdrError("missing source timestamp, cannot align HDR metadata") from e
         return sorted(out)
 
     def leave_out(self, frames: list[int], register: Callable | None = None) -> None:
@@ -241,9 +245,15 @@ class Extraction:
 
 def _video_times(video: Path, ffprobe: str, register: Callable | None) -> list[float]:
     """When each frame is shown, in milliseconds."""
-    text = subsync._run([ffprobe, "-v", "error", "-select_streams", "v:0", "-show_entries", "packet=pts_time",
+    text = subsync._run([ffprobe, "-v", "error", "-select_streams", "V:0", "-show_entries", "packet=pts_time",
                          "-of", "csv=p=0", str(video)], _HOURS, register)
-    return sorted(1000 * float(x.strip(",")) for x in text.split() if x.strip(",") not in ("", "N/A"))
+    try:
+        times = sorted(1000 * float(x.strip(",")) for x in text.split() if x.strip(","))
+    except ValueError as e:
+        raise DynamicHdrError("missing output timestamp, cannot align HDR metadata") from e
+    if not times or any(not math.isfinite(t) for t in times):
+        raise DynamicHdrError("no usable timestamps for HDR metadata")
+    return times
 
 
 def ranges(numbers: list[int]) -> list[tuple[int, int]]:
@@ -262,6 +272,8 @@ def skipped(old: list[float], new: list[float]) -> list[int] | None:
     HandBrake skips frames that cannot be decoded, such as the first ones of a video that was cut. The others keep
     their times, apart from one shift for all of them.
     """
+    if len(set(old)) != len(old) or len(set(new)) != len(new):
+        return None  # frame removal is ambiguous
     missing = len(old) - len(new)
     if missing <= 0 or not new or missing > 50:
         return [] if missing == 0 else None
@@ -296,7 +308,8 @@ def track_options(p: dict, times: list[float], folder: Path) -> list[str]:
                         ("display_dimensions", "--display-dimensions")):
         if p.get(key) not in (None, ""):
             out += [option, f"0:{p[key]}"]
-    (folder / "times.txt").write_text("# timestamp format v2\n" + "".join(f"{t:.0f}\n" for t in times))
+    base = min(0.0, times[0])
+    (folder / "times.txt").write_text("# timestamp format v2\n" + "".join(f"{t-base:.6f}\n" for t in times))
     return [*out, "--timestamps", f"0:{folder / 'times.txt'}"]
 
 
@@ -352,7 +365,7 @@ def inject(video: Path, data: Extraction, ffmpeg_path: str | None, ffprobe_path:
     show(0.1)
     raw, target = folder / "video.hevc", folder / "new.mkv"
     run([find_executable("ffmpeg", ffmpeg_path), "-hide_banner", "-nostdin", "-v", "error", "-y", "-i", str(video),
-         "-map", "0:v:0", "-c", "copy", "-bsf:v", "hevc_mp4toannexb", "-f", "hevc", str(raw)], raw, 0.1, 0.3)
+         "-map", "0:V:0", "-c", "copy", "-bsf:v", "hevc_mp4toannexb", "-f", "hevc", str(raw)], raw, 0.1, 0.3)
     # Dolby Vision goes last: its data has to be at the end of each frame.
     for cmd, start in (([hdr10plus_tool, "inject", "-j", str(data.plus)] if data.plus else [], 0.3),
                        ([dovi_tool, "inject-rpu", "--rpu-in", str(data.rpu)] if data.rpu else [], 0.5)):
@@ -367,11 +380,11 @@ def inject(video: Path, data: Extraction, ffmpeg_path: str | None, ffprobe_path:
         run([mkvmerge, "-q", "-o", str(target), *track_options(track["properties"], times, folder), str(raw),
              "-D", str(video)], target, 0.7, 1)
     except subsync.SyncError as e:  # mkvmerge also ends with an error code when it only has a warning
-        if "Warning:" not in str(e) or "Error:" in str(e):
+        if e.returncode != 1 or not target.is_file() or not target.stat().st_size:
             raise
     if rate := track["properties"].get("default_duration"):
         # Without its frame rate players guess one. mkvmerge leaves it out when it is given the time of each frame.
-        subsync._run([str(Path(mkvmerge).with_name(f"mkvpropedit{Path(mkvmerge).suffix}")), str(target),
+        subsync._run([find_executable("mkvpropedit"), str(target),
                       "--edit", "track:v1", "--set", f"default-duration={rate}"], 600, register)
     _replace(target, video)
     return len(times)

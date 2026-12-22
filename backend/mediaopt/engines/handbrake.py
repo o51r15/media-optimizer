@@ -127,6 +127,12 @@ def test_encoder(exe: str, encoder: str, sample: str, workdir: Path, timeout: in
 
 # "Automatic" uses the graphics card for reading only when it was at least this much faster here.
 CLEARLY_FASTER = 1.15
+SPLIT_BENCHMARK = ("nvenc_h265_10bit", "nvenc_av1_10bit")
+CPU_BENCHMARK = ("x265_10bit", "svt_av1_10bit", "x264")
+SPLIT_MODES = ("auto", "off")
+SPLIT_CLEARLY_FASTER = 1.10
+SPLIT_MAX_SIZE_RATIO = 1.10
+SPLIT_TEST_SECONDS = 10
 _SPEED = re.compile(r"average encoding speed for job is ([\d.]+) fps")
 
 
@@ -213,8 +219,82 @@ def size_limit(profile: dict) -> tuple[int | None, int | None]:
     return profile.get("max_width") or (h and -(-h * 16 // 9 // 2) * 2), h
 
 
+def choose_split_encode(encoder: str, info: MediaInfo | None, profile: dict, measured: dict,
+                        mode: str = "auto", gpu_workers: int = 1) -> bool:
+    """Use NVIDIA split-frame encoding when benchmarked faster on 4K with a single GPU worker."""
+    if mode != "auto" or gpu_workers > 1 or encoder not in SPLIT_BENCHMARK or not info:
+        return False
+    if not ((info.width or 0) >= 3840 or (info.height or 0) >= 2160):
+        return False
+    max_w, max_h = size_limit(profile)
+    if (max_w and max_w < 3840) or (max_h and max_h < 2160):
+        return False
+    s = measured.get(encoder) or {}
+    return bool(s.get("base_fps") and s.get("split_fps", 0) >= SPLIT_CLEARLY_FASTER * s["base_fps"]
+                and s.get("size_ratio", 1.0) <= SPLIT_MAX_SIZE_RATIO)
+
+
+def measure_cpu_encoder(exe: str, encoder: str, sample: str, workdir: Path, timeout: int = 120) -> float | None:
+    """Benchmark a CPU encoder on 2 seconds of the sample clip and return average fps."""
+    out = workdir / f"cpu-test-{encoder}.mkv"
+    try:
+        started = time.monotonic()
+        r = subprocess.run(
+            [exe, "-i", sample, "-o", str(out), "-e", encoder, "-q", "28",
+             "--start-at", "seconds:0", "--stop-at", "seconds:2", "-a", "none", "-s", "none"],
+            capture_output=True, timeout=timeout,
+        )
+        if r.returncode or not out.exists() or out.stat().st_size == 0:
+            return None
+        m = _SPEED.search(r.stderr.decode(errors="replace"))
+        fps = float(m.group(1)) if m else 0.0
+        # HandBrake reports 0 for very short jobs. Elapsed time gives a safe low figure.
+        return round(fps or 48 / max(time.monotonic() - started, 0.1), 1)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    finally:
+        out.unlink(missing_ok=True)
+
+
+def measure_split_encode(exe: str, encoder: str, sample: str, frames: int, workdir: Path,
+                         decoder: str | None = None) -> dict | None:
+    """Benchmark default vs split-frame encoding on a short 4K clip."""
+    base_out = workdir / f"split-base-{encoder}.mkv"
+    split_out = workdir / f"split-on-{encoder}.mkv"
+    common = ["--start-at", "seconds:0", "--stop-at", f"seconds:{SPLIT_TEST_SECONDS}",
+              "-e", encoder, "-q", "26", "-a", "none", "-s", "none"]
+    if decoder:
+        common += ["--enable-hw-decoding", decoder]
+    speeds: dict[str, float] = {}
+    sizes: dict[str, int] = {}
+    try:
+        for key, out, extra in (("base_fps", base_out, []),
+                                ("split_fps", split_out, ["-x", "split_encode_mode=forced"])):
+            started = time.monotonic()
+            r = subprocess.run([exe, "-i", sample, "-o", str(out), *common, *extra],
+                               capture_output=True, timeout=180)
+            m = _SPEED.search(r.stderr.decode(errors="replace"))
+            if r.returncode or not out.exists() or out.stat().st_size == 0:
+                return None
+            fps = float(m.group(1)) if m else 0.0
+            # HandBrake reports 0 for very short jobs. Elapsed time gives a safe low figure.
+            speeds[key] = round(fps or frames / max(time.monotonic() - started, 0.1), 1)
+            sizes[key] = out.stat().st_size
+        return {
+            "base_fps": speeds["base_fps"],
+            "split_fps": speeds["split_fps"],
+            "size_ratio": round(sizes["split_fps"] / sizes["base_fps"], 4),
+        }
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    finally:
+        base_out.unlink(missing_ok=True)
+        split_out.unlink(missing_ok=True)
+
+
 def build_command(exe: str, source: str, output: str, profile: dict, encoder: str,
-                  info: MediaInfo | None = None, decoder: str | None = None, dynamic_hdr: bool = True) -> list[str]:
+                  info: MediaInfo | None = None, decoder: str | None = None, dynamic_hdr: bool = True,
+                  split_encode: bool = False) -> list[str]:
     """Translate one of our profiles into HandBrakeCLI arguments.
 
     Defaults preserve all audio (passthrough where possible), all subtitles and
@@ -247,11 +327,23 @@ def build_command(exe: str, source: str, output: str, profile: dict, encoder: st
         cmd += ["--no-hdr-dynamic-metadata"]
     if decoder:
         cmd += ["--enable-hw-decoding", decoder]
+    if split_encode:
+        cmd += ["-x", "split_encode_mode=forced"]
     # Audio: keep every track; passthrough lossless/surround, fall back to the profile codec.
     cmd += _track_arguments(profile, info) if selective else ["--all-audio", "--aencoder", "copy"]
     cmd += _subtitle_arguments(profile, info) if pick_subtitles else ["--all-subtitles"]
-    cmd += ["--audio-copy-mask", "aac,ac3,eac3,truehd,dts,dtshd,mp3,flac,opus",
-            "--audio-fallback", profile.get("audio_fallback", "ac3")]
+    # MKV can carry multichannel PCM or FLAC losslessly. Do not implicitly downmix 7.1 to AC3.
+    mkv = profile.get("container", "av_mkv") == "av_mkv"
+    fallback = profile.get("audio_fallback", "ac3")
+    copied = [info.audio[c.index] for c in tracks.choose_audio(profile, info.audio) if not c.convert] if info else []
+    if any((a.channels or 0) > 6 and (a.codec.startswith("pcm_") or a.codec in ("truehd", "dts", "flac", "mlp"))
+           for a in copied):
+        if mkv:
+            fallback = "flac24"
+        else:
+            raise ValueError("choose MKV or explicitly convert the audio to avoid a 7.1 channel downmix")
+    mask = "aac,ac3,eac3,truehd,dts,dtshd,mp3,flac,opus"
+    cmd += ["--audio-copy-mask", mask + (",pcm" if mkv else ""), "--audio-fallback", fallback]
     # Pass source track names through. Not --aname/--subname: those split on commas, so a comma in one
     # title shifts every later name. Automatic naming would label an unnamed 5.1 track "Stereo".
     cmd += ["--keep-aname", "--keep-subname", "--automatic-naming-behaviour", "off"]

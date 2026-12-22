@@ -1,6 +1,6 @@
 [project]
 name = "mediaopt"
-version = "0.1.7.1"
+version = "0.1.7.15"
 description = "Self-hosted media library optimiser using HandBrakeCLI, FFprobe and FFmpeg (working name)"
 license = "GPL-3.0-or-later"
 requires-python = ">=3.11"
@@ -9,6 +9,7 @@ dependencies = [
     "uvicorn[standard]>=0.30",
     "ffsubsync>=0.5.1,<0.6",  # its output is parsed, so stay on a tested series
     "pysubs2>=1.8",
+    "chardet>=5,<8",
     "httpx>=0.27",
     "keyring>=25,<26",
     "watchdog>=6,<7",

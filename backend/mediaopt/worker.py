@@ -18,7 +18,7 @@ import time
 from collections.abc import Callable
 from pathlib import Path
 
-from . import converted, jobs, profiles, replace, scanner, subtracks, tracks
+from . import converted, jobs, paths, profiles, replace, scanner, subtracks, tracks
 from .db import Database
 from .engines import dynamic_hdr, handbrake, verify
 from .engines.ffprobe import ProbeError, probe
@@ -28,6 +28,14 @@ from .subtitles import my_languages
 
 POLL_SECONDS = 2.0
 STOP_SECONDS = 20  # how long a stop waits for running jobs to end
+
+
+def _size_change(saved: int) -> str:
+    if saved == 0:
+        return "same size"
+    return f"{abs(saved)} bytes {'smaller' if saved > 0 else 'larger'}"
+
+
 _WARNINGS = "\nWarnings: "  # separates the warnings line from the rest of a job message
 
 
@@ -60,6 +68,7 @@ class WorkerPool:
         self.work_dir.mkdir(parents=True, exist_ok=True)
         self.hb_override, self.ffprobe_path, self.ffmpeg_path = handbrake_path, ffprobe_path, ffmpeg_path
         self.replacer = replace.Replacer(self.data_dir / "journal")
+        self.on_recovery: Callable[[str, int, int], None] | None = None
         self._threads: list[threading.Thread] = []
         self._stop = threading.Event()
         self.paused = threading.Event()
@@ -78,6 +87,7 @@ class WorkerPool:
         self.plex_subtitles = None  # set when the connections are there
         self.on_added: Callable[[str], None] = lambda path: None  # a subtitle was saved next to a video
         self._media_locks: dict[int, threading.Lock] = {}
+        self._reviews: dict[int, replace.ReviewGuard] = {}
         self.on_replaced: Callable[[str], None] = lambda path: None
 
     def subtitle_order(self) -> list[tuple]:
@@ -102,16 +112,88 @@ class WorkerPool:
         return json.loads(r["value"]) if r else default
 
     # ---- lifecycle -----------------------------------------------------
+    def _validate_replay(self, j: replace.Journal) -> None:
+        """Bind old journals to the current library before any filesystem operation."""
+        if not j.job_id:
+            sub = self.db.one("SELECT s.id, l.root_path FROM subtitles s JOIN media_files m ON m.id=s.media_id "
+                              "JOIN libraries l ON l.id=m.library_id WHERE s.path=?", (j.original,))
+            if not sub:
+                raise replace.ReplaceError("no matching subtitle for this journal")
+            j.subtitle_id, j.library_root = sub["id"], sub["root_path"]
+            return
+        row = self.db.one("SELECT m.id, m.path, l.root_path FROM jobs j JOIN media_files m ON m.id=j.media_id "
+                          "JOIN libraries l ON l.id=m.library_id WHERE j.id=?", (j.job_id,))
+        if not row or row["path"] not in (j.original, j.final):
+            raise replace.ReplaceError("no matching video for this journal")
+        if self.db.one("SELECT 1 FROM jobs WHERE media_id=? AND id<>? AND (status IN "
+                       "('queued','preparing','converting','verifying','review_required','replacing') "
+                       "OR replacement_state IN ('pending','deferred'))", (row["id"], j.job_id)):
+            raise replace.ReplaceError("overlapping conversions, inspect both outputs and backups")
+        j.library_root = row["root_path"]
+
+    def _file_progress(self, jid: int) -> replace.ReadProgress | None:
+        notify = self.on_recovery
+        if not notify:
+            return None
+        row = self.db.one("SELECT m.title, m.series, m.season, m.episode, m.path FROM jobs j "
+                          "JOIN media_files m ON m.id=j.media_id WHERE j.id=?", (jid,))
+        label = f"Job #{jid}" if jid else "Subtitle"
+        if row:
+            title = row["series"] or row["title"] or Path(row["path"]).stem
+            if title:
+                label = " ".join(title.split())[:140]
+                if row["series"] and isinstance(row["season"], int) and isinstance(row["episode"], int):
+                    label += f" S{row['season']:02}E{row['episode']:02}"
+
+        def emit(done: int, total: int) -> None:
+            # Losing the tray must never abort or change the outcome of a file check.
+            with contextlib.suppress(Exception):
+                notify(label, done, total)
+
+        emit(0, 0)
+        return emit
+
     def startup_recovery(self) -> None:
-        for a in self.replacer.recover_all():
+        for a in self.replacer.recover_all(self._record_replacement, self._validate_replay, self._file_progress):
             self.db.event("warning", "recovery", f"Interrupted replacement {a}")
-            job = self.db.one("SELECT status FROM jobs WHERE id=?", (a.get("job_id"),))
-            if job and job["status"] != "completed":
-                status = "completed" if a["action"] == "rolled forward" else "review_required"
-                jobs.set_status(self.db, a["job_id"], status, f"recovered after restart: {a['action']}")
+            jid = a.get("job_id")
+            job = self.db.one("SELECT status FROM jobs WHERE id=?", (jid,))
+            if not job or job["status"] == "completed":
+                continue
+            if a["action"] == "rolled back":
+                self._review_interruption(jid)
+            elif a["action"] == "recovery deferred":
+                jobs.set_status(self.db, jid, "failed", a["detail"], replacement_state="deferred")
+        # Also reconcile the gaps before the first journal write and after old
+        # versions removed their journal but had not yet updated SQLite.
+        for row in self.db.query("SELECT id FROM jobs WHERE status='replacing'"):
+            self._review_interruption(row["id"])
+        for r in self.db.query("SELECT j.id FROM jobs j JOIN media_files m ON m.id=j.media_id "
+                               "JOIN libraries l ON l.id=m.library_id WHERE j.status='verifying' "
+                               "AND j.verified_sha256 IS NOT NULL AND (j.replacement_state='saving' "
+                               "OR l.protection_mode='manual_approval')"):
+            self._review_interruption(r["id"])
         n = jobs.recover_after_restart(self.db)
         if n:
             self.db.event("warning", "queue", f"{n} interrupted job(s) re-queued; encoding restarts from the beginning")
+
+    def _review_interruption(self, jid: int) -> None:
+        j = self.db.one("SELECT j.*, m.path FROM jobs j JOIN media_files m ON j.media_id=m.id WHERE j.id=?", (jid,))
+        try:
+            report = self._file_progress(jid)
+            st = os.stat(j["path"])
+            if (j["verified_sha256"] and st.st_size == j["source_size"] and st.st_mtime_ns == j["source_mtime_ns"]
+                    and j["output_path"]
+                    and replace.sha256_file(j["output_path"], report=report) == j["verified_sha256"]):
+                jobs.set_status(self.db, jid, "review_required", "Interrupted replacement. Check both files."
+                                + _WARNINGS + "New approval required.", replacement_state=None,
+                                output_size=os.path.getsize(j["output_path"]))
+                return
+        except OSError:
+            pass
+        jobs.set_status(self.db, jid, "failed",
+                        f"Replacement interrupted. Inspect {j['path']} and recovery backups before retrying.",
+                        replacement_state=None)
 
     def start(self) -> None:
         self.hb = handbrake.detect(self.hb_override, self.data_dir)
@@ -158,25 +240,90 @@ class WorkerPool:
         for t in threads:
             t.join(timeout=max(0, end - time.monotonic()))
 
-    def cancel(self, job_id: int) -> bool:
-        j = self.db.one("SELECT status FROM jobs WHERE id=?", (job_id,))
-        if not j:
-            return False
-        if j["status"] in ("queued", "review_required"):
-            out = self.db.one("SELECT output_path FROM jobs WHERE id=?", (job_id,))
-            if out and out["output_path"]:
-                Path(out["output_path"]).unlink(missing_ok=True)
-            jobs.set_status(self.db, job_id, "cancelled", "cancelled by user")
-            return True
-        if j["status"] == "replacing":
-            return False  # never interrupt a replacement midway
         with self._lock:
-            self._cancel.add(job_id)
-            p = self._procs.get(job_id)
+            reviews, self._reviews = self._reviews, {}
+        for guard in reviews.values():
+            guard.close()
+
+    def _take_review(self, jid: int) -> replace.ReviewGuard:
+        with self._lock:
+            return self._reviews.pop(jid, None) or replace.ReviewGuard()
+
+    def discard_review(self, job_id: int, status: str) -> bool:
+        row = self.db.one("SELECT media_id FROM jobs WHERE id=?", (job_id,))
+        if not row:
+            return False
+        with self.media_lock(row["media_id"]), contextlib.closing(self._take_review(job_id)) as guard:
+            j = self.db.one("SELECT status, output_path, verified_sha256 FROM jobs WHERE id=?", (job_id,))
+            if not j or j["status"] != "review_required":
+                return False
+            library = self.db.one("SELECT m.path,l.root_path FROM media_files m JOIN libraries l "
+                                  "ON l.id=m.library_id WHERE m.id=?", (row["media_id"],))
+            if j["output_path"] and Path(j["output_path"]).parent == Path(library["path"]).parent:
+                paths.ensure_within(j["output_path"], library["root_path"])
+            message = f"{status} by user"
+            if j["output_path"] and os.path.isfile(j["output_path"]):
+                digest = j["verified_sha256"]
+                if guard.confirm(j["output_path"], digest, delete=True):
+                    guard.close()
+                elif digest and replace.sha256_file(j["output_path"]) == digest:
+                    Path(j["output_path"]).unlink()
+                else:
+                    message += f"; unverified copy left at {j['output_path']}"
+            jobs.set_status(self.db, job_id, status, message)
+            return True
+
+    def cancel(self, job_id: int) -> bool:
+        with self._lock, self.db.tx():
+            j = self.db.one("SELECT status FROM jobs WHERE id=?", (job_id,))
+            if not j:
+                return False
+            if j["status"] == "queued":
+                jobs.set_status(self.db, job_id, "cancelled", "cancelled by user")
+                return True
+            running = j["status"] in ("preparing", "converting", "verifying")
+            if running:
+                self._cancel.add(job_id)
+                p = self._procs.get(job_id)
+        if running:
             if p:
                 _suspend(p, False)
                 _terminate(p)
-        return True
+            return True
+        return j["status"] == "review_required" and self.discard_review(job_id, "cancelled")
+
+    def resolve_recovery(self, jid: int) -> None:
+        """Acknowledge manual repair. Never infer savings, delete a backup or replay an abandoned swap."""
+        row = self.db.one("SELECT media_id FROM jobs WHERE id=?", (jid,))
+        if not row:
+            raise ValueError("unknown job")
+        with self.media_lock(row["media_id"]), self.db.tx():
+            j = self.db.one("SELECT j.*, m.path, l.root_path FROM jobs j JOIN media_files m ON m.id=j.media_id "
+                            "JOIN libraries l ON l.id=m.library_id WHERE j.id=?", (jid,))
+            if not j or j["replacement_state"] not in ("deferred", "pending"):
+                raise ValueError("no pending recovery")
+            paths.ensure_within(j["path"], j["root_path"])
+            record = self.replacer.pending(jid)
+            if record and j["path"] not in (record.original, record.final):
+                raise ValueError("recovery record does not match this video")
+            if not os.path.isfile(j["path"]) or not os.path.getsize(j["path"]):
+                if not record or os.path.lexists(j["path"]) or record.final == j["path"]:
+                    raise ValueError("restore the video to its library path first")
+                paths.ensure_within(record.final, j["root_path"])
+                if not os.path.isfile(record.final) or not os.path.getsize(record.final):
+                    raise ValueError("restore the video to its library path first")
+                if Path(record.final).with_suffix("") != Path(j["path"]).with_suffix(""):
+                    raise ValueError("unexpected recovery destination")
+                self._adopt_path(record, j)
+            if record:
+                if os.path.lexists(record.backup) or os.path.lexists(record.staged):
+                    raise ValueError("preserve the remaining backup and staged file elsewhere before resolving")
+                p = self.replacer.journal_dir / f"{record.id}.json"
+                paths.ensure_within(p, self.replacer.journal_dir)
+                p.rename(p.with_suffix(f".{time.time_ns()}.resolved"))
+            self.db.execute("UPDATE jobs SET replacement_state='resolved', recovered_bytes=0, "
+                            "message='Recovery resolved manually. Rescan before converting.' WHERE id=?", (jid,))
+            self.db.event("info", "recovery", f"Job {jid} resolved manually. No files removed.")
 
     def skip_check(self, job_id: int) -> bool:
         """End the subtitle check of a running job, so that it starts converting. What was finished is kept."""
@@ -221,10 +368,12 @@ class WorkerPool:
                 jobs.set_status(self.db, job["id"], "queued", str(e))
                 self.paused.set()
                 self.db.event("warning", "worker", f"Processing paused: {e}")
-            except Exception as e:  # any failure leaves the original untouched
+            except Exception as e:
                 if self._stop.is_set() and self._interrupted(job["id"]):
                     continue
-                jobs.set_status(self.db, job["id"], "failed", str(e)[:1000])
+                status = self.db.one("SELECT status FROM jobs WHERE id=?", (job["id"],))
+                if status and status["status"] not in ("completed", "failed"):
+                    jobs.set_status(self.db, job["id"], "failed", str(e)[:1000])
                 self.db.event("error", "worker", f"Job {job['id']} failed: {e}")
             finally:
                 self._cleanup_output(job["id"])
@@ -239,9 +388,14 @@ class WorkerPool:
         return bool(j) and j["status"] in ("preparing", "converting", "verifying")
 
     def _cleanup_output(self, jid: int) -> None:
-        j = self.db.one("SELECT status, output_path FROM jobs WHERE id=?", (jid,))
+        j = self.db.one("SELECT status, output_path, verified_sha256 FROM jobs WHERE id=?", (jid,))
+        if j and j["verified_sha256"] and j["status"] == "failed":
+            return  # a replacement journal or a user may still need this verified file
         if j and j["output_path"] and j["status"] in ("failed", "cancelled", "rejected"):
             try:
+                if j["verified_sha256"] and replace.sha256_file(j["output_path"]) != j["verified_sha256"]:
+                    self.db.event("warning", "worker", f"Job {jid}: changed output left in place")
+                    return
                 _remove(Path(j["output_path"]))
             except OSError as e:  # must not end the worker
                 self.db.event("warning", "worker", f"Job {jid}: could not delete {j['output_path']}: {e}")
@@ -261,6 +415,8 @@ class WorkerPool:
         lib = self.db.one("SELECT * FROM libraries WHERE id=?", (media["library_id"],))
         prof = profiles.get(job["profile"], self.db)
         src = media["path"]
+        paths.ensure_within(src, lib["root_path"])
+        self._check_cancelled(jid)
         log = lambda t: jobs.append_log(self.db, jid, f"[{time.strftime('%H:%M:%S')}] {t}\n")  # noqa: E731
 
         # 1-2. analyse + record original
@@ -291,6 +447,10 @@ class WorkerPool:
 
         verified = self.setting("verified_hw_encoders", [])
         enc, _ = profiles.choose_encoder(prof, job["hardware"], verified, self.hb.encoders)
+        if (src_info.hdr or prof.get("requires_10bit")) and not any(bit in enc for bit in ("10bit", "12bit")):
+            raise RuntimeError("this conversion requires a 10-bit encoder")
+        if self.hb.encoders and enc not in self.hb.encoders:
+            raise RuntimeError(f"HandBrake does not have the required encoder {enc}")
         dyn = dynamic_hdr.plan(prof, enc, src_info, dynamic_hdr.read(src, self.ffprobe_path)
                                if src_info.hdr else dynamic_hdr.Dynamic())
         if dyn.found:
@@ -309,6 +469,9 @@ class WorkerPool:
             raise NoSpace(f"waiting for free space in {os.path.dirname(src)}. Make room on that drive, for example by "
                           "approving finished conversions, then press Resume processing")
         out = tmp_root / f"job-{jid}{'.mp4' if prof.get('container') == 'av_mp4' else '.mkv'}"
+        if self.db.one("SELECT id FROM jobs WHERE id<>? AND output_path=? AND status IN "
+                       "('review_required','replacing')", (jid, str(out))):
+            raise RuntimeError(f"another job still needs {out}")
         _remove(out)
 
         # Compare the subtitles with the speech before the long encode.
@@ -339,32 +502,51 @@ class WorkerPool:
         jobs.begin_step(self.db, jid, "convert")
         decoder = handbrake.choose_decoder(prof, enc, verified, self.setting("hw_decoding", {}),
                                            "HDR10+" if dyn.found.plus else src_info.hdr)
-        if dyn.how == "encoder" or dyn.found.dv_profile not in (None, 8):
-            # Only HandBrake's own decoder passes the data on. Two layers in one video were not tested with a card.
+        if dyn.how == "encoder" or (dyn.found.dv_profile not in (None, 8)
+                                    and not (dyn.found.dv_profile == 7 and decoder == "nvdec")):
+            # Only HandBrake's own decoder passes the data on; for dual-layer profile 7 only NVDEC is verified.
             decoder = None
         extraction = dynamic_hdr.Extraction(src, dyn.found, tmp_root / f"job-{jid}-hdr", self.ffmpeg_path) \
             if dyn.how == "inject" else None
 
-        def convert(decoder: str | None) -> None:
+        use_split = handbrake.choose_split_encode(
+            enc, src_info, prof, self.setting("hw_split_encode", {}),
+            self.setting("split_encode", "auto"), int(self.setting("gpu_workers", 1)))
+
+        def convert(decoder: str | None, split: bool = False) -> None:
             cmd = handbrake.build_command(self.hb.path, src, str(out), prof, enc, src_info, decoder,
-                                          dynamic_hdr=not dyn.found or dyn.how == "encoder")
-            jobs.set_status(self.db, jid, "converting", f"encoding with {enc}, "
+                                          dynamic_hdr=not dyn.found or dyn.how == "encoder", split_encode=split)
+            jobs.set_status(self.db, jid, "converting",
+                            f"encoding with {enc}{' (split-frame)' if split else ''}, "
                             f"decoding on the {'graphics card' if decoder else 'processor'}",
                             command=json.dumps(cmd), engine_version=f"HandBrake {self.hb.version}",
-                            output_path=str(out))
+                            output_path=str(out), verified_sha256=None)
             log("Command: " + " ".join(cmd))
             self._encode(jid, cmd, log)
         show = self._shows(jid)
         try:
             try:
-                convert(decoder)
+                convert(decoder, use_split)
             except RuntimeError as e:
                 self._check_cancelled(jid)
-                if not decoder:
+                if use_split:
+                    log(f"Split-frame encoding failed ({e}); trying again without split-frame")
+                    _remove(out)
+                    try:
+                        convert(decoder, False)
+                    except RuntimeError as e2:
+                        self._check_cancelled(jid)
+                        if not decoder:
+                            raise
+                        log(f"Decoding on the graphics card failed ({e2}); trying again with the processor")
+                        _remove(out)
+                        convert(None, False)
+                elif decoder:
+                    log(f"Decoding on the graphics card failed ({e}); trying again with the processor")
+                    _remove(out)
+                    convert(None, False)
+                else:
                     raise
-                log(f"Decoding on the graphics card failed ({e}); trying again with the processor")
-                _remove(out)
-                convert(None)
             if not out.exists() or out.stat().st_size == 0:
                 raise RuntimeError("HandBrake reported success but produced no output")
             if extraction:
@@ -375,6 +557,7 @@ class WorkerPool:
                 shutil.rmtree(extraction.folder, ignore_errors=True)
         tag = converted.tag_value(prof["name"])
         tagged = False
+        subtitle_warning = None
         added = [o for o in synced if o.file]
         if added:
             doing = "Adding the corrected subtitles to the new file"
@@ -390,6 +573,8 @@ class WorkerPool:
                 log(f"Could not add the synced subtitles: {e}")
                 if kept != before:  # it would be left without the tracks they were to replace
                     raise RuntimeError(f"the new subtitles could not be added: {e}") from e
+                subtitle_warning = ("The new subtitles could not be added or verified. "
+                                    "Check the converted file before approving. See the job log for details.")
                 for o in added:
                     o.file, o.result = None, "failed"
                     o.note = "synced copy could not be added to the file (see the job log)"
@@ -408,24 +593,38 @@ class WorkerPool:
         # 6-9. verify
         jobs.begin_step(self.db, jid, "verify")
         jobs.set_status(self.db, jid, "verifying", "Comparing the new file with the original", progress=0, eta_s=None)
+        verify_hw = verify.choose_hw_verify(self.setting("hw_verify", {}), self.setting("gpu_verify", "auto"))
+        if verify_hw:
+            log(f"Verifying with the graphics card ({verify_hw.upper()})")
+        before_check = out.stat()
         res = verify.verify_output(tracks.expected(prof, src_info), st.st_size, str(out), prof,
-                                   profiles.min_savings(prof, lib),
                                    self.ffprobe_path, self.ffmpeg_path,
                                    decode_mode=self.setting("decode_check", "full"), source_path=src,
                                    added_subtitles=[o.language for o in added],
-                                   register=lambda p: self._register(jid, p), progress=show, dynamic=dyn)
+                                   register=lambda p: self._register(jid, p), progress=show, dynamic=dyn,
+                                   hwaccel=verify_hw)
         self._check_cancelled(jid)
         log("Verification: " + res.summary())
         out_size = out.stat().st_size
         if not res.ok:
             failed = [c for c in res.checks if not c[1]]
-            only_size = all(n in ("output smaller", "savings above threshold") for n, _, _ in failed)
             out.unlink(missing_ok=True)
-            jobs.set_status(self.db, jid, "rejected" if only_size else "failed",
-                            "rejected: " + "; ".join(f"{n} ({d})" for n, _, d in failed), output_size=out_size)
+            jobs.set_status(self.db, jid, "failed",
+                            "Verification failed. Original kept. " + "; ".join(f"{n} ({d})" for n, _, d in failed),
+                            output_size=out_size)
             return
 
+        # Bind the checked bytes to this job, including while waiting beside the original.
+        digest = replace.sha256_file(str(out))
+        after_check = out.stat()
+        if (before_check.st_size, before_check.st_mtime_ns, before_check.st_ino) != (
+                after_check.st_size, after_check.st_mtime_ns, after_check.st_ino):
+            raise RuntimeError("the output changed during verification")
+        self.db.execute("UPDATE jobs SET verified_sha256=? WHERE id=?", (digest, jid))
+        self._check_cancelled(jid)
+
         # 10. original unchanged?
+        paths.ensure_within(src, lib["root_path"])
         st2 = os.stat(src)
         if st2.st_size != st.st_size or st2.st_mtime_ns != st.st_mtime_ns:
             out.unlink(missing_ok=True)
@@ -433,6 +632,20 @@ class WorkerPool:
 
         mode = lib["protection_mode"]
         saved = st.st_size - out_size
+        # Existing automatic replacement permissions did not cover below-limit outputs.
+        # Preserve those files for an explicit choice, even when the library is automatic.
+        automatic = mode in ("auto_recovery", "auto_replace")
+        if subtitle_warning:
+            res.warnings.append(subtitle_warning)
+            if automatic:
+                mode = "manual_approval"
+        if saved <= 0:
+            res.warnings.append("No space saved. Compare both files before approving.")
+            if automatic:
+                mode = "manual_approval"
+        elif automatic and 100 * saved < profiles.min_savings(prof, lib) * st.st_size:
+            mode = "manual_approval"
+            res.warnings.append("Below the previous automatic replacement limit. Please review both files.")
         check = ""
         if asked and not can_add:
             check = "\nSubtitle check: skipped, because this profile makes files that no subtitles can be added to."
@@ -447,7 +660,7 @@ class WorkerPool:
         warn += _WARNINGS + "; ".join(res.warnings) if res.warnings else ""
         if mode == "dry_run":
             jobs.set_status(self.db, jid, "completed",
-                            f"dry run: verified, would save {saved} bytes; original untouched; "
+                            f"dry run: verified, {_size_change(saved)}; original untouched; "
                             f"output kept at {out}{warn}",
                             output_size=out_size)
             return
@@ -455,23 +668,42 @@ class WorkerPool:
             jobs.begin_step(self.db, jid, "save")
             jobs.set_status(self.db, jid, "verifying", "Saving the new file next to the original",
                             progress=0, eta_s=None)
+            dest = str(out)
+
+            def record_destination(path: str) -> None:
+                paths.ensure_within(path, lib["root_path"])
+                self.db.execute("UPDATE jobs SET output_path=?, output_size=?, replacement_state='saving' WHERE id=?",
+                                (path, out_size, jid))
+            guard = replace.ReviewGuard()
             try:
-                dest = replace.place_separate_output(src, str(out), converted.suffix(self.db), show)
+                dest = replace.place_separate_output(src, str(out), converted.suffix(self.db), show,
+                                                     record_destination, guard)
             except (OSError, replace.ReplaceError) as e:  # approving still works from the working folder
+                self.db.execute("UPDATE jobs SET output_path=?, replacement_state=NULL WHERE id=?", (dest, jid))
                 log(f"Could not save the converted file next to the original: {e}")
                 warn += f"\nThe converted file could not be saved next to the original: {e}"
             else:
-                self.db.execute("UPDATE jobs SET output_path=? WHERE id=?", (dest, jid))
                 log(f"Saved as {dest}")
                 with contextlib.suppress(OSError):
                     _remove(out)
-            self._check_cancelled(jid)
-            jobs.set_status(self.db, jid, "review_required",
-                            f"verified; saves {saved} bytes; awaiting approval{warn}", output_size=out_size)
+            with self._lock, self.db.tx():
+                self._check_cancelled(jid)
+                if guard.file is not None and not self._stop.is_set():
+                    # Bound waiting handles. Older reviews can always use the recorded digest.
+                    if len(self._reviews) >= 128:
+                        self._reviews.pop(next(iter(self._reviews))).close()
+                    self._reviews[jid] = guard
+                else:
+                    guard.close()
+                jobs.set_status(self.db, jid, "review_required",
+                                f"verified; {_size_change(saved)}; awaiting approval{warn}", output_size=out_size,
+                                output_path=dest, replacement_state=None)
             return
         if mode == "separate_output":
             jobs.begin_step(self.db, jid, "save")
-            dest = replace.place_separate_output(src, str(out), converted.suffix(self.db), show)
+            dest = replace.place_separate_output(
+                src, str(out), converted.suffix(self.db), show,
+                before_publish=lambda path: paths.ensure_within(path, lib["root_path"]))
             with contextlib.suppress(OSError):
                 _remove(out)
             self._record(media["id"], prof["name"])
@@ -498,58 +730,119 @@ class WorkerPool:
         log(f"Put {names} into all {n} frames")
 
     def finish_replacement(self, jid: int, mode: str | None = None) -> dict:
-        """Steps 11-16: verified copy, recoverable swap, refresh, record."""
-        job = self.db.one("SELECT * FROM jobs WHERE id=?", (jid,))
-        media = self.db.one("SELECT * FROM media_files WHERE id=?", (job["media_id"],))
-        lib = self.db.one("SELECT * FROM libraries WHERE id=?", (media["library_id"],))
-        if not mode:
-            mode = lib["protection_mode"]
-            if mode == "manual_approval":
-                mode = "auto_recovery" if self.setting("keep_originals", False) else "auto_replace"
-        if not job["output_path"] or not os.path.exists(job["output_path"]):
-            raise RuntimeError("converted output is missing; re-run the job")
-        if os.path.getsize(job["output_path"]) != job["output_size"]:
-            raise RuntimeError(f"the converted file changed after it was checked: {job['output_path']}")
-        notes = (job["message"] or "").partition("\n")[2]  # the subtitle and warnings lines
-        jobs.begin_step(self.db, jid, "save")
-        jobs.set_status(self.db, jid, "replacing", "Replacing the original", progress=0, eta_s=None)
-        try:
-            with self.media_lock(media["id"]):
-                r = self.replacer.replace(jid, media["path"], job["output_path"], mode,
-                                          job["source_size"], job["source_mtime_ns"],
-                                          lib["recovery_path"], lib["root_path"],
-                                          self._shows(jid, can_stop=False))
-        except replace.SourceChanged as e:
-            jobs.set_status(self.db, jid, "failed", f"{e}; the converted file is still at {job['output_path']}")
-            raise
-        except Exception as e:
-            jobs.set_status(self.db, jid, "failed", f"replacement failed, original restored: {e}; "
-                                                    f"the converted file is still at {job['output_path']}")
-            raise
-        if r["final"] != media["path"]:
-            self.db.execute("UPDATE media_files SET path=?, rel_path=? WHERE id=?",
-                            (r["final"], os.path.relpath(r["final"], lib["root_path"]), media["id"]))
-        scanner.rescan_one(self.db, r["final"], self.ffprobe_path)
-        self.db.execute(
-            "UPDATE media_files SET optimized_profile=?, status='completed', est_size_bytes=NULL WHERE id=?",
-            (job["profile"], media["id"]))
-        self._record(media["id"], profiles.name_of(job["profile"], self.db))
-        msg = f"replaced; {job['source_size'] - job['output_size']} bytes saved"
-        if media["nlink"] > 1:
-            msg += " (original was hardlinked: space is freed once the other link, e.g. a seeding torrent, is removed)"
-        if r.get("recovery_copy"):
-            msg += f"; original kept at {r['recovery_copy']}"
-        elif r.get("not_deleted"):
-            msg += f"; the original is in use and is deleted at the next start of the app: {r['not_deleted']}"
-        elif mode == "auto_replace":
-            msg += "; original deleted"
-        jobs.set_status(self.db, jid, "completed", msg + (f"\n{notes}" if notes else ""))
-        self.db.event("info", "worker", f"Job {jid}: {msg}")
+        """Serialize approval and recheck the job after taking its media lock."""
+        mid = self.db.one("SELECT media_id FROM jobs WHERE id=?", (jid,))["media_id"]
+        with self.media_lock(mid), contextlib.closing(self._take_review(jid)) as guard:
+            job = self.db.one("SELECT * FROM jobs WHERE id=?", (jid,))
+            if job["status"] not in ("review_required", "verifying"):
+                raise RuntimeError("this job is no longer ready for replacement")
+            media = self.db.one("SELECT * FROM media_files WHERE id=?", (mid,))
+            lib = self.db.one("SELECT * FROM libraries WHERE id=?", (media["library_id"],))
+            if not mode:
+                mode = lib["protection_mode"]
+                if mode == "manual_approval":
+                    mode = "auto_recovery" if self.setting("keep_originals", False) else "auto_replace"
+            if not job["verified_sha256"]:
+                raise RuntimeError("this conversion predates content verification; keep the original and convert again")
+            if not job["output_path"] or not os.path.isfile(job["output_path"]):
+                raise RuntimeError("converted output is missing; re-run the job")
+            if os.path.getsize(job["output_path"]) != job["output_size"]:
+                raise RuntimeError(f"the converted file changed after it was checked: {job['output_path']}")
+            notes = (job["message"] or "").partition("\n")[2]
+            paths.ensure_within(media["path"], lib["root_path"])
+            if Path(job["output_path"]).parent == Path(media["path"]).parent:
+                paths.ensure_within(job["output_path"], lib["root_path"])
+            final = str(Path(media["path"]).with_suffix(Path(job["output_path"]).suffix))
+            with self._lock, self.db.tx():
+                self._check_cancelled(jid)
+                self._check_collision(final, mid)
+                jobs.begin_step(self.db, jid, "save")
+                jobs.set_status(self.db, jid, "replacing", "Replacing the original", progress=0, eta_s=None)
+            try:
+                r = self.replacer.replace(
+                    jid, media["path"], job["output_path"], mode, job["source_size"], job["source_mtime_ns"],
+                    lib["recovery_path"], lib["root_path"], self._shows(jid, can_stop=False),
+                    expected_digest=job["verified_sha256"], guard=guard if job["status"] == "review_required" else None,
+                    on_commit=lambda j, result: self._record_replacement(j, result, notes),
+                )
+            except Exception as e:
+                if self.db.one("SELECT status FROM jobs WHERE id=?", (jid,))["status"] != "completed":
+                    journal = self.replacer.pending(jid)
+                    msg = f"replacement failed: {e}. Check the files before retrying."
+                    if journal:
+                        msg += f" Recovery pending. Backup path: {journal.backup}. Restart to retry recovery."
+                    jobs.set_status(self.db, jid, "failed", msg, replacement_state="deferred" if journal else None)
+                raise
         try:
             self.on_replaced(r["final"])
-        except Exception as e:  # the file is safely in place; only the message to other servers failed
+        except Exception as e:
             self.db.event("warning", "integrations", f"after job {jid}: {e}")
         return r
+
+    def _check_collision(self, final: str, mid: int) -> list[dict]:
+        rows = self.db.query("SELECT id,missing FROM media_files WHERE " + scanner._PATH_LOOKUP + " AND id<>?",
+                             (final, mid))
+        for other in rows:
+            if not other["missing"] or self.db.one(
+                    "SELECT 1 FROM jobs WHERE media_id=? AND (status IN "
+                    "('queued','preparing','converting','verifying','review_required','replacing') "
+                    "OR replacement_state IN ('deferred','pending'))", (other["id"],)):
+                raise replace.ReplaceError("another library entry already owns the destination")
+        return rows
+
+    def _adopt_path(self, record: replace.Journal, job: dict) -> None:
+        """Keep history and subtitle references for every stale spelling of this destination."""
+        for other in self._check_collision(record.final, job["media_id"]):
+            self.db.execute("UPDATE media_files SET path=? WHERE id=?",
+                            (f"{record.final}.missing-{record.id}-{other['id']}", other["id"]))
+        self.db.execute("UPDATE media_files SET path=?, rel_path=?, missing=0 WHERE id=?",
+                        (record.final, os.path.relpath(record.final, job["root_path"]), job["media_id"]))
+
+    def _record_replacement(self, j: replace.Journal, result: dict, notes: str = "") -> None:
+        """Persist the outcome before the journal can disappear. Safe to repeat after a crash."""
+        if not j.job_id:  # subtitles use the same file journal
+            if j.subtitle_id:
+                st = os.stat(j.final)
+                self.db.execute("UPDATE subtitles SET status='synced', output_path=?, work_path=NULL, "
+                                "size_bytes=?, mtime_ns=?, message=? WHERE id=? AND path=?",
+                                (j.final, st.st_size, st.st_mtime_ns, f"Original kept at {j.kept}",
+                                 j.subtitle_id, j.original))
+            return
+        job = self.db.one("SELECT j.*, m.path, l.root_path FROM jobs j JOIN media_files m ON j.media_id=m.id "
+                          "JOIN libraries l ON l.id=m.library_id WHERE j.id=?", (j.job_id,))
+        if not job or job["path"] not in (j.original, j.final):
+            raise replace.ReplaceError(f"No matching job for {j.final}")
+        if result.get("recovery_copy"):
+            state, detail = "retained", f"original kept at {result['recovery_copy']}"
+        elif result.get("not_deleted"):
+            state, detail = "pending", f"original still in use at {result['not_deleted']}; retry at next start"
+        elif j.linked:
+            state, detail = "linked", "other hard links still refer to the original"
+        elif j.digest and j.mode == "auto_replace":
+            state, detail = "deleted", "original deleted"
+        else:
+            state, detail = "unknown", "original disposition unconfirmed"
+        saved = (job["source_size"] or 0) - (job["output_size"] or 0)
+        msg = f"replaced; {_size_change(saved)}; {detail}" + (f"\n{notes}" if notes else "")
+        if job["status"] == "completed":
+            # A delayed deletion can complete when a newer job already owns the media.
+            self.db.execute("UPDATE jobs SET replacement_state=?, recovered_bytes=?, message=? WHERE id=?",
+                            (state, saved if state == "deleted" else 0, msg, j.job_id))
+            return
+        if j.final != job["path"]:
+            with self.db.tx():
+                self._adopt_path(j, job)
+        try:
+            scanner.rescan_one(self.db, j.final, self.ffprobe_path)
+        except Exception as e:
+            self.db.event("warning", "recovery", f"Rescan needed for {j.final}: {e}")
+        with self.db.tx():
+            self.db.execute("UPDATE media_files SET optimized_profile=?, est_size_bytes=NULL WHERE id=?",
+                            (job["profile"], job["media_id"]))
+            self._record(job["media_id"], profiles.name_of(job["profile"], self.db))
+            jobs.set_status(self.db, j.job_id, "completed", msg, replacement_state=state,
+                            recovered_bytes=saved if state == "deleted" else 0)
+            self.db.event("info", "worker", f"Job {j.job_id}: {msg}")
 
     def _record(self, media_id: int, profile_name: str) -> None:
         self.db.execute("UPDATE media_files SET converted_at=?, converted_with=? WHERE id=?",
@@ -614,8 +907,11 @@ class WorkerPool:
         proc = subprocess.Popen(cmd, **kwargs)
         with self._lock:
             self._procs[jid] = self._encoders[jid] = proc
-            if self.held:
+            stop = jid in self._cancel or self._stop.is_set()
+            if self.held and not stop:
                 _suspend(proc, True)
+        if stop:
+            _terminate(proc)
         err_tail: list[str] = []
 
         def drain_stderr():
@@ -643,6 +939,7 @@ class WorkerPool:
         rc = proc.wait()
         with self._lock:
             self._encoders.pop(jid, None)
+            self._procs.pop(jid, None)
         t.join(timeout=5)
         log("HandBrake log (tail):\n" + "".join(err_tail[-40:]))
         if jid in self._cancel:

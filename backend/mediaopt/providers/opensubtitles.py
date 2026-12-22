@@ -38,6 +38,7 @@ from .base import (
     ProviderError,
     Query,
     QuotaExhausted,
+    save_srt,
 )
 
 SERVICE = "OpenSubtitles"
@@ -98,7 +99,7 @@ class OpenSubtitles:
                  sleep: Callable[[float], None] = time.sleep, clock: Callable[[], float] = time.time):
         self.db, self.cache_dir = db, Path(cache_dir)
         self._sleep, self._clock = sleep, clock
-        self._http = httpx.Client(timeout=30, transport=transport, follow_redirects=False)
+        self._http = httpx.Client(timeout=30, transport=transport, follow_redirects=False, trust_env=False)
         self._lock = threading.RLock()
         self._last = 0.0
         self._token: str | None = None
@@ -182,7 +183,15 @@ class OpenSubtitles:
             self._sleep(min(wait, interval))
         self._last = self._clock()
         try:
-            return self._http.request(method, url, headers=headers, json=body)
+            with self._http.stream(method, url, headers=headers, json=body) as response:
+                data = bytearray()
+                for chunk in response.iter_bytes():
+                    if len(data) + len(chunk) > MAX_SUBTITLE_BYTES:
+                        raise ProviderError("OpenSubtitles response exceeds the size limit")
+                    data.extend(chunk)
+                # iter_bytes has already handled any transfer encoding.
+                meta = {k: v for k, v in response.headers.items() if k not in ("content-encoding", "content-length")}
+                return httpx.Response(response.status_code, headers=meta, content=bytes(data), request=response.request)
         except httpx.HTTPError as e:
             raise ProviderError(f"OpenSubtitles could not be reached ({type(e).__name__})") from None
 
@@ -290,7 +299,9 @@ class OpenSubtitles:
                 searches.append(({"query": text, **extra}, False))
         seen: set[int] = set()
         for params, by_hash in searches:
-            r = self._request("GET", "/subtitles", params={**common, **params})
+            with self._lock:
+                search = self._signed_in if self._token else self._request
+                r = search("GET", "/subtitles", params={**common, **params})
             if r.status_code != 200:
                 raise ProviderError(_problem(r))
             found = [c for c in (self._candidate(item, q, by_hash) for item in _json(r).get("data") or []) if c]
@@ -328,7 +339,19 @@ class OpenSubtitles:
     # ---- download --------------------------------------------------------
     def cached(self, c: Candidate) -> Path | None:
         f = self.cache_dir / f"{int(c.file_id)}.srt"
-        return f if f.is_file() else None
+        try:
+            if not f.is_file() or f.stat().st_size > MAX_SUBTITLE_BYTES:
+                return None
+            data = f.read_bytes()
+            if b"-->" not in data or b"<html" in data.lower():
+                return None
+            try:
+                data.decode("utf-8-sig")
+            except UnicodeDecodeError:
+                return save_srt(data, ".srt", c.language, f)
+            return f
+        except (OSError, ProviderError):
+            return None
 
     def download(self, c: Candidate) -> Path:
         """Return the subtitle file, using one download of the daily quota unless it is cached."""
@@ -382,10 +405,7 @@ class OpenSubtitles:
                 raise ProviderError(f"subtitle download failed ({type(e).__name__})") from None
             self.cache_dir.mkdir(parents=True, exist_ok=True)
             target = self.cache_dir / f"{int(c.file_id)}.srt"
-            part = target.with_suffix(".part")
-            part.write_bytes(data)
-            os.replace(part, target)
-            return target
+            return save_srt(bytes(data), ".srt", c.language, target)
         raise ProviderError("subtitle download was redirected too many times")
 
 

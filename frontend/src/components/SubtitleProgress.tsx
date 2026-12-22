@@ -1,11 +1,8 @@
 import { Clock, LoaderCircle } from 'lucide-react'
 import type { ReactNode } from 'react'
 import type { Subtitle } from '../api'
-import { left } from './JobSteps'
 import { Bar, Busy } from './ui'
-
-export const STEP = { searching: 'Looking for matching subtitles online', starting: 'Getting ready', reading: 'Step 1 of 2: reading the sound of the movie', comparing: 'Step 2 of 2: comparing the subtitle with the speech' }
-export const WORKING = ['queued', 'syncing', 'applying']
+import { STEP, left } from './progressText'
 
 /** How far the check of a subtitle is, in a box that stands out from the text around it. */
 export default function SubtitleProgress({ s, title = 'Checking the subtitle', children }: { s?: Subtitle; title?: string; children?: ReactNode }) {

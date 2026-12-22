@@ -12,12 +12,12 @@
 * **Untested against real servers.** Written from their official API descriptions and tested with fake servers. **Test connection** only reads.
 
 ## Watching
-* A file that a torrent program still has open, for example while seeding, waits until it is closed.
+* The Windows watcher permits concurrent readers. Writers and exclusive locks can still delay processing.
 
 ## Windows package
 * **Changing to the background service from the icon was not tried with the real service.** The steps, refusing the Windows question, and the data folder's rights are tested; the service itself was last tested by hand on 2026-12-15.
 * In *When I sign in* mode nothing is converted while nobody is signed in.
-* If several people use the computer, only the one who installed the app can run it in *When I sign in* mode: others may read the data folder but not change it.
+* If several people use the computer, only the one who installed the app can run it in *When I sign in* mode: access to the shared data folder depends on the permissions granted by setup.
 * Not signed, so SmartScreen warns.
 * The web page has no sign-in. Anyone using this computer can open it and change settings.
 * Uninstalling leaves the service account's Windows profile in `C:\Windows\ServiceProfiles\MediaOptimizer`.
@@ -25,7 +25,7 @@
 
 ## Conversion
 * HandBrake drops "forced" flags on audio and on non-default subtitles. The job warns about it.
-* 7.1 PCM audio would be downmixed, so such a file is rejected instead of converted.
+* For 7.1 audio, prefer MKV. A conversion that would unexpectedly change the channel count fails verification.
 * Subtitles whose timing drifts partway through a film are flagged, not fixed.
 
 ## Find subtitles

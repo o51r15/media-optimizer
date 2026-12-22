@@ -1,7 +1,8 @@
 import { Check, ChevronRight, TriangleAlert } from 'lucide-react'
-import { useState, type ReactNode } from 'react'
+import { useState } from 'react'
 import { mediaName, type ProbeSubtitleTrack, type Subtitle } from '../api'
 import { Button } from './ui'
+import { name, and, languageNames } from './languages'
 
 const FROM: Record<string, string> = { opensubtitles: 'OpenSubtitles', subsource: 'SubSource', plex: 'Plex' }
 /** When the original is deleted; null if it is kept. */
@@ -19,12 +20,6 @@ const code = (t: ProbeSubtitleTrack) => {
   const c = (t.language || 'und').toLowerCase()
   try { return Intl.getCanonicalLocales(OLD[c] ?? c)[0] } catch { return c }
 }
-const name = (language: string) => {
-  if (language === 'und') return 'Unknown language'
-  try { return new Intl.DisplayNames(['en'], { type: 'language' }).of(language) ?? language } catch { return language }
-}
-const and = (names: string[]) => names.length > 1 ? `${names.slice(0, -1).join(', ')} and ${names.at(-1)}` : names.join('')
-export const languageNames = (codes: string[]) => and(codes.map(name))
 const tracks = (n: number) => `${n.toLocaleString()} ${n === 1 ? 'track' : 'tracks'}`
 
 const REGIONS: Record<string, [RegExp, string][]> = {
@@ -54,7 +49,9 @@ const summary = (list: ProbeSubtitleTrack[], indexes: number[]) => [...new Set(i
 }).sort((x, y) => y.n - x.n || x.text.localeCompare(y.text))
 
 /** What the popup says before tracks are left out: what is lost, and what the new file does get. Null when all are kept. */
-export const removal = (list: ProbeSubtitleTrack[], keep: number[], added: Subtitle[], originalDeleted: Gone): ReactNode => {
+export function Removal({ list, keep, added, originalDeleted }: {
+  list: ProbeSubtitleTrack[]; keep: number[]; added: Subtitle[]; originalDeleted: Gone
+}) {
   const off = list.flatMap((_, i) => keep.includes(i) ? [] : [i])
   if (!off.length) return null
   const gets = [

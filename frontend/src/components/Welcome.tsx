@@ -5,11 +5,9 @@ import { api, type Library, type SystemStatus } from '../api'
 import FolderPicker, { type Kind, type PickedFolder } from './FolderPicker'
 import { LanguagePicker } from './MyLanguages'
 import { Button } from './ui'
+import { OPEN } from './setupEvent'
 
 type Choice = { path: string; name: string; kind: Kind; error?: string }
-const OPEN = 'open-setup'
-export const openSetup = () => window.dispatchEvent(new Event(OPEN))
-
 const PROTECTION = [
   ['manual_approval', 'Ask me first', 'You look at each result and approve it. Nothing is replaced until then. Approving deletes the original, unless you choose to keep it in Settings. Best to start with.'],
   ['auto_recovery', 'Replace, but keep the original', 'The smaller file takes its place, and the original moves to a recovery folder. Space is freed when you empty that folder.'],
@@ -39,7 +37,7 @@ export default function Welcome() {
     setStep(1); setList([]); setAdded(0); setMode('manual_approval'); setBrowse(false)
     ref.current?.showModal()
     api.get<{ subtitle_languages: string[] }>('/api/settings').then(s => setLanguages(s.subtitle_languages)).catch(() => {})
-    api.get<SystemStatus>('/api/system/status').then(s => setGpus(!!s.engines.handbrake.hardware_encoders.length && !!s.engines.ffmpeg.path && !s.verified_hw_encoders.length)).catch(() => {})
+    api.get<SystemStatus>('/api/system/status').then(s => setGpus(!!s.engines.handbrake.path && !!s.engines.ffmpeg.path && !s.hw_tested_version)).catch(() => {})
     api.post<PickedFolder[]>('/api/folders/suggestions').then(f => { setFound(f); if (!f.length) setBrowse(true) }).catch(() => setBrowse(true))
   }
   useEffect(() => {
@@ -78,7 +76,7 @@ export default function Welcome() {
 
   return (<>
     {testing && <div role="status" className="fixed bottom-4 right-4 max-md:bottom-20 max-md:left-4 z-20 max-w-sm rounded-lg border border-line bg-panel px-4 py-3 text-sm shadow-lg">
-      Testing your graphics card, about a minute. Wait for this before you start converting, or the slower processor may be used.</div>}
+      Testing your GPU and CPU encoders, about a minute. Wait for this before you start converting, or the slower encoder may be used.</div>}
     <dialog ref={ref} aria-labelledby="setup-title" onCancel={e => { e.preventDefault(); if (!busy) close() }}
       className="m-auto w-[min(42rem,calc(100vw-1.5rem))] max-h-[calc(100dvh-1.5rem)] overflow-hidden rounded-xl border border-line bg-panel text-fg p-0 backdrop:bg-black/60">
       <div className="flex flex-col max-h-[calc(100dvh-1.75rem)]">
@@ -113,7 +111,7 @@ export default function Welcome() {
               <p className="mb-2 text-xs text-muted">Movies can come with dozens of subtitle tracks. The app checks only these, and suggests leaving out the rest.</p>
               <LanguagePicker value={languages} onChange={setLanguages} /></div>
             {gpus && <label className="flex items-start gap-3 border-t border-line pt-3 px-2.5"><input type="checkbox" className="mt-1" checked={test} onChange={e => setTest(e.target.checked)} />
-              <span><span className="font-medium">Test my graphics card now</span><span className="block text-xs text-muted">A graphics card converts much faster. The test uses a made-up clip and takes about a minute.</span></span></label>}
+              <span><span className="font-medium">Test my GPU &amp; CPU encoders now</span><span className="block text-xs text-muted">Checks your graphics card and processor encoders (plus 4K split-frame and CUDA verification) using made-up clips. Takes about a minute.</span></span></label>}
           </>}
         </div>
         <footer className="flex items-center gap-2 px-5 py-3 border-t border-line">

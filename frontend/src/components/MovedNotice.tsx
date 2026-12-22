@@ -1,6 +1,7 @@
 import { useState } from 'react'
 import { api } from '../api'
-import { Button, Card, usePoll } from './ui'
+import { Button, Card } from './ui'
+import { usePoll } from './hooks'
 
 /** Says once what happened to the settings of the older "Media Optimizer (my account)" (see movein.py). */
 export default function MovedNotice() {

@@ -1,10 +1,11 @@
-import { ArrowUpToLine, Ban, Check, Copy, FolderOpen, Play, RotateCcw, X } from 'lucide-react'
-import { useState } from 'react'
-import { api, bytes, type Job, mediaName, type SystemStatus } from '../api'
+import { ArrowUpToLine, Ban, Copy, FolderOpen, Play, RotateCcw } from 'lucide-react'
+import { type ReactNode, useState } from 'react'
+import { api, bytes, historyMessage, type Job, mediaName, type SystemStatus } from '../api'
 import JobSteps, { JobTimes } from '../components/JobSteps'
 import LiveStats from '../components/LiveStats'
-import { MEANING } from '../components/Status'
-import { Badge, Button, Empty, ErrorNote, Page, useKeepOriginals, usePoll } from '../components/ui'
+import { Badge, Button, Empty, ErrorNote, Page } from '../components/ui'
+import { MEANING } from '../components/statusLabels'
+import { usePoll } from '../components/hooks'
 
 function FilePath({ job, file, label, canOpen, onError }: { job: Job; file: 'original' | 'converted'; label: string; canOpen: boolean; onError: (m: string | null) => void }) {
   const [copied, setCopied] = useState(false)
@@ -25,7 +26,9 @@ function FilePath({ job, file, label, canOpen, onError }: { job: Job; file: 'ori
 
 export type JobsData = { data: Job[] | null; error: string | null; refresh: () => void }
 
-export function JobList({ url, mode, jobsData }: { url: string; mode: 'queue' | 'review' | 'history'; jobsData?: JobsData }) {
+export function JobList({ url, mode, jobsData, reviewActions }: {
+  url: string; mode: 'queue' | 'review' | 'history'; jobsData?: JobsData; reviewActions?: (job: Job) => ReactNode
+}) {
   const polled = usePoll(
     () => (jobsData ? Promise.resolve([] as Job[]) : api.get<Job[]>(url)),
     jobsData ? 0 : mode === 'history' ? 10000 : 2000,
@@ -35,9 +38,15 @@ export function JobList({ url, mode, jobsData }: { url: string; mode: 'queue' | 
   const refresh = jobsData ? jobsData.refresh : polled.refresh
   const [err, setErr] = useState<string | null>(null)
   const { data: sys } = usePoll(() => mode === 'review' ? api.get<SystemStatus>('/api/system/status') : Promise.resolve(null), 0)
-  const keepOriginals = useKeepOriginals()
-  const act = (p: Promise<unknown>) => p.then(refresh).catch(e => setErr(String(e.message)))
-  const text = (j: Job) => mode === 'review' ? (j.message ?? '').split('\n').slice(1).join('\n') : j.message  // the first line only repeats the sizes
+  const [pending, setPending] = useState(false)
+  const act = async (request: () => Promise<unknown>) => {
+    if (pending) return
+    setPending(true)
+    setErr(null)
+    try { await request(); refresh() } catch (e) { setErr((e as Error).message) }
+    finally { setPending(false) }
+  }
+  const text = (j: Job) => mode === 'review' ? (j.message ?? '').split('\n').slice(1).join('\n') : historyMessage(j)  // the first line only repeats the sizes
   const CHECK = 'Subtitle check: '
   const TRACKS = 'Subtitle tracks: '
   const HDR = 'HDR: '
@@ -45,12 +54,17 @@ export function JobList({ url, mode, jobsData }: { url: string; mode: 'queue' | 
   const trackResult = (j: Job) => j.message?.split('\n').find(l => l.startsWith(TRACKS))?.slice(TRACKS.length)
   const subsResult = (j: Job) => j.message?.split('\n').find(l => l.startsWith(CHECK))?.slice(CHECK.length)
   const rest = (j: Job) => (text(j) ?? '').split('\n').filter(l => !l.startsWith(CHECK) && !l.startsWith(TRACKS) && !l.startsWith(HDR) && !(subsResult(j) && l.startsWith('Subtitles: '))).join('\n')
-  if (!data?.length) return <><ErrorNote error={error ?? err} /><Empty>{mode === 'review' ? 'Nothing waiting for approval.' : mode === 'queue' ? 'The queue is empty.' : 'No finished jobs yet.'}</Empty></>
+  if (error && !data?.length) return <div role="alert" className="space-y-2">
+    <ErrorNote error={error} />
+    <Button onClick={refresh}>Retry loading</Button>
+  </div>
+  if (!data) return <div role="status" className="text-sm text-muted">Loading {mode === 'queue' ? 'conversion queue' : mode}…</div>
+  if (!data.length) return <><ErrorNote error={error ?? err} /><Empty>{mode === 'review' ? 'Nothing waiting for approval.' : mode === 'queue' ? 'The queue is empty.' : 'No finished jobs yet.'}</Empty></>
   return (
     <div className="space-y-2">
       <ErrorNote error={error ?? err} />
       {mode === 'review' && sys && !sys.can_open_files && <p className="text-xs text-muted">The app runs in the background here, so it cannot open windows for you. Copy a path and paste it into Explorer.</p>}
-      {data.map((j, i) => (
+      {data.map(j => (
         <div key={j.id} className="rounded-lg border border-line bg-panel p-3">
           <div className="flex flex-wrap items-center gap-3">
             <span className="text-xs text-muted w-8">#{j.id}</span>
@@ -60,7 +74,9 @@ export function JobList({ url, mode, jobsData }: { url: string; mode: 'queue' | 
                 <Badge status={j.status} label={MEANING[j.message?.startsWith('dry run') ? 'tested' : j.status]?.label ?? j.status.replace('_', ' ')} />
               </div>
               <div className="text-xs text-muted truncate">{j.profile_name} · {j.resolution} {j.video_codec} · {bytes(j.source_size)}
-                {j.output_size ? <> → {bytes(j.output_size)} <span className="text-good">({(100 * (1 - j.output_size / j.source_size)).toFixed(0)}% smaller)</span></> : null}
+                {j.output_size && j.source_size > 0 ? <> → {bytes(j.output_size)} <span className={j.output_size < j.source_size ? 'text-good' : 'text-warn'}>
+                  ({j.output_size === j.source_size ? 'same size' : `${Number((100 * Math.abs(j.source_size - j.output_size) / j.source_size).toFixed(2))}% ${j.output_size < j.source_size ? 'smaller' : 'larger'}`})
+                </span></> : null}
                 {j.engine_version ? ` · ${j.engine_version}` : ''}</div>
               {trackResult(j) && <div className="text-sm mt-1 break-words"><span className="text-muted">Subtitle tracks:</span> {trackResult(j)}</div>}
               {subsResult(j) && <div className="text-sm mt-1 break-words"><span className="text-muted">Subtitles:</span> {subsResult(j)}</div>}
@@ -69,17 +85,23 @@ export function JobList({ url, mode, jobsData }: { url: string; mode: 'queue' | 
               {rest(j) && !(mode === 'queue' && ['verifying', 'replacing'].includes(j.status)) && <div className="text-xs mt-0.5 text-muted break-words whitespace-pre-line">{rest(j)}</div>}
             </div>
             <div className="flex gap-1.5 shrink-0">
-              {mode === 'queue' && j.status === 'queued' && i > 0 &&
-                <Button title="Move to top" onClick={() => act(api.post(`/api/jobs/${j.id}/move`, { before_job_id: data.find(x => x.status === 'queued')?.id }))}><ArrowUpToLine size={14} /></Button>}
-              {mode === 'review' && <>
-                <Button kind="primary" disabled={keepOriginals === undefined} title={keepOriginals ? 'Put the new file in place; the original moves to the recovery folder' : 'Put the new file in place and delete the original for good'} onClick={() => act(api.post(`/api/jobs/${j.id}/approve?keep_original=${keepOriginals}`))}><Check size={14} /> {keepOriginals === false ? 'Approve, delete original' : 'Approve'}</Button>
-                <Button title="Discard the converted file and keep the original" onClick={() => act(api.post(`/api/jobs/${j.id}/reject`))}><X size={14} /> Reject</Button></>}
+              {mode === 'queue' && j.status === 'queued' && j.id !== data.find(x => x.status === 'queued')?.id &&
+                <Button disabled={pending} title="Move to top" onClick={() => act(() => api.post(`/api/jobs/${j.id}/move`, { before_job_id: data.find(x => x.status === 'queued')?.id }))}><ArrowUpToLine size={14} /></Button>}
+              {mode === 'review' && reviewActions?.(j)}
               {mode === 'queue' && j.status !== 'replacing' &&
-                <Button kind="danger" title="Cancel" onClick={() => act(api.post(`/api/jobs/${j.id}/cancel`))}><Ban size={14} /></Button>}
-              {mode === 'history' && ['failed', 'cancelled', 'rejected'].includes(j.status) &&
-                <Button title="Retry" onClick={() => act(api.post(`/api/jobs/${j.id}/retry`))}><RotateCcw size={14} /> Retry</Button>}
+                <Button disabled={pending} kind="danger" title="Cancel" onClick={() => act(() => api.post(`/api/jobs/${j.id}/cancel`))}><Ban size={14} /></Button>}
+              {mode === 'history' && (j.replacement_state === 'deferred' || j.replacement_state === 'pending') ?
+                <Button disabled={pending} onClick={() => {
+                  if (window.confirm('Have you inspected the video and preserved its backups? This closes recovery for this job and stops automatic retries.')) {
+                    act(() => api.post(`/api/jobs/${j.id}/resolve?inspected=true`))
+                  }
+                }}>Mark recovery resolved</Button> : mode === 'history' && ['failed', 'cancelled', 'rejected'].includes(j.status) &&
+                <Button disabled={pending} title="Retry" onClick={() => act(() => api.post(`/api/jobs/${j.id}/retry`))}><RotateCcw size={14} /> Retry</Button>}
             </div>
           </div>
+          {mode === 'review' && !j.content_verified && <p className="mt-2 text-sm text-warn">
+            This conversion was made before content checks were saved. Dismiss this job and convert again to enable approval. Both files will stay in place.
+          </p>}
           {mode === 'review' && sys && <div className="mt-2 border-t border-line divide-y divide-line text-sm">
             <FilePath job={j} file="original" label="Original" canOpen={sys.can_open_files} onError={setErr} />
             <FilePath job={j} file="converted" label="Converted" canOpen={sys.can_open_files} onError={setErr} /></div>}

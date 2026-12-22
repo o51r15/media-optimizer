@@ -3,8 +3,9 @@ import { useEffect, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { api, type SubtitleOverview as Overview, type SubtitleSource } from '../api'
 import { FindAll, Searching } from './SubtitleOverview'
-import { languageNames } from './SubtitleTracks'
-import { Button, usePoll } from './ui'
+import { Button } from './ui'
+import { languageNames } from './languages'
+import { usePoll } from './hooks'
 
 const movies = (n: number) => `${n.toLocaleString()} ${n === 1 ? 'movie' : 'movies'}`
 
@@ -16,10 +17,10 @@ export default function FindForMany({ ids, count, code, onRunning }: {
   const [started, setStarted] = useState(false)
   const { data: sources } = usePoll(() => api.get<SubtitleSource[]>('/api/subtitle-sources'), 0)
   const { data: o, refresh } = usePoll(() => api.get<Overview>(`/api/subtitles/overview?limit=1&language=${encodeURIComponent(code)}`),
-    started ? 2000 : 0, [started, code])
+    started ? 2000 : 0, [started, code], result => { if (result.bulk?.running) setStarted(true) })
   const b = o?.bulk
   const running = !!b?.running
-  useEffect(() => { onRunning(running); if (running) setStarted(true) }, [running, onRunning])
+  useEffect(() => { onRunning(running) }, [running, onRunning])
   const usable = sources?.filter(s => s.enabled && s.ready) ?? []
   return <>
     {running && b ? <Searching b={b} now={o?.now ?? null} onStop={() => { api.post('/api/subtitles/cancel').then(refresh) }} />

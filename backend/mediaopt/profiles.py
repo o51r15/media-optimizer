@@ -65,7 +65,7 @@ BUILTIN_PROFILES: dict[str, dict] = {
 HW_ENCODERS = {
     "hevc": {"nvidia": "nvenc_h265_10bit", "intel": "qsv_h265_10bit", "amd": "vce_h265_10bit"},
     "h264": {"nvidia": "nvenc_h264", "intel": "qsv_h264", "amd": "vce_h264"},
-    "av1": {"nvidia": "nvenc_av1_10bit", "intel": "qsv_av1_10bit", "amd": "vce_av1"},
+    "av1": {"nvidia": "nvenc_av1_10bit", "intel": "qsv_av1_10bit", "amd": "vce_av1_10bit"},
 }
 
 _HW_ENCODERS_8BIT = {
@@ -142,7 +142,7 @@ def _get(key: str, db: Database | None) -> dict:
 
 def list_profiles(db: Database | None = None) -> list[dict]:
     custom = db.query("SELECT id FROM profiles ORDER BY name COLLATE NOCASE") if db else []
-    return [get(k) for k in BUILTIN_PROFILES] + [get(f"custom_{r['id']}", db) for r in custom]
+    return [get(k, db) for k in BUILTIN_PROFILES] + [get(f"custom_{r['id']}", db) for r in custom]
 
 
 def _in_format(p: dict, codec: str) -> dict:
@@ -157,6 +157,7 @@ def _in_format(p: dict, codec: str) -> dict:
         out[q] = min(max(value, 1), _QUALITY_MAX[codec])
     out["bpp"] = round(p["bpp"] * _BPP[codec][0] / _BPP[was][0], 4)
     if codec == "h264":
+        out["requires_10bit"] = False
         depth = 8  # most players cannot play 10-bit H.264
     elif was == "h264":
         depth = 10
@@ -194,13 +195,13 @@ def choose_encoder(profile: dict, hardware: str, verified_hw: list[str], availab
     """
     own = profile.get("encoder", "auto")
     if hardware == "auto" and own != "auto":
-        if own in verified_hw:
+        if own in verified_hw and (not profile.get("requires_10bit") or "10bit" in own):
             return own, "gpu"
         hardware = "cpu"
     codec = profile.get("codec", "hevc")
     cpu = profile.get("cpu_encoder", "x265_10bit")
-    if cpu not in available and available:
-        cpu = "x265" if "x265" in available else available[0]
+    if profile.get("requires_10bit") and "10bit" not in cpu:
+        cpu = CPU_ENCODERS.get((codec, 10), "x265_10bit")
     if hardware in ("auto", "gpu"):
         for enc in gpu_encoders(codec, profile.get("bit_depth", 10)):  # NVIDIA, Intel, AMD
             if enc in verified_hw:

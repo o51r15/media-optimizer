@@ -1,5 +1,6 @@
 import { api } from '../api'
-import { Page, usePoll } from '../components/ui'
+import { Page } from '../components/ui'
+import { usePoll } from '../components/hooks'
 
 type Ev = { id: number; ts: string; level: string; source: string; message: string }
 export default function Events() {

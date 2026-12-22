@@ -20,8 +20,16 @@ CLIP_4K_FRAMES = 40 * 24
 def make_4k_clip(out: Path, decoder: str, ffmpeg: str | None = None) -> None:
     """Forty seconds like a 4K disc: 10-bit H.265 at 60 Mbit/s. Made on the same graphics card."""
     codec = {"nvdec": "hevc_nvenc", "qsv": "hevc_qsv"}[decoder]
-    _make(out, ["-i", "testsrc2=size=3840x2160:rate=24:duration=40", "-vf", "noise=alls=14:allf=t,format=p010le",
-                "-c:v", codec, "-b:v", "60M", "-maxrate", "80M", "-bufsize", "80M"], ffmpeg, 180)
+    # FFmpeg builds differ in the 10-bit input format supported by the hardware encoder.
+    for fmt in ("p010le", "yuv420p10le"):
+        try:
+            _make(out, ["-i", "testsrc2=size=3840x2160:rate=24:duration=40", "-vf",
+                        f"noise=alls=14:allf=t,format={fmt}", "-c:v", codec, "-profile:v", "main10",
+                        "-b:v", "60M", "-maxrate", "80M", "-bufsize", "80M"], ffmpeg, 180)
+            return
+        except RuntimeError:
+            if fmt == "yuv420p10le":
+                raise
 
 
 def _make(out: Path, args: list[str], ffmpeg: str | None, timeout: int) -> None:

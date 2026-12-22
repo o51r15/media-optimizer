@@ -39,7 +39,7 @@ class Fake:
         return httpx.Response(200, json=answers[path]) if path in answers else httpx.Response(204)
 
     def sent(self):
-        return [c for c in self.calls if c[0] == "POST"]
+        return [c for c in self.calls if c[0] == "POST" or c[1].endswith("/refresh")]
 
 
 @pytest.fixture
@@ -83,7 +83,7 @@ def test_replaced_file_refreshes_its_folder(app_env, server, tmp_path):
     server.calls.clear()
     hub.tick()
     assert sorted(server.sent()) == sorted([
-        ("POST", "/library/sections/1/refresh", {"path": "/data/Movies/Film (2020)"}, None),
+        ("GET", "/library/sections/1/refresh", {"path": "/data/Movies/Film (2020)"}, None),
         ("POST", "/Library/Media/Updated", {},
          {"Updates": [{"Path": "/data/Movies/Film (2020)", "UpdateType": "Modified"}]})])
 
@@ -209,7 +209,7 @@ def test_subtitle_search_and_refresh_match_by_themselves(elsewhere):
     client.put("/api/integrations/plex", json={"url": "http://plex.test", "key": "P"})
     assert _mappings(client) == {}
     assert app.state.integrations._send(("plex", str(movies / "One (2001)")))
-    assert ("POST", "/library/sections/1/refresh", {"path": r"H:\Media\Movies\One (2001)"}) in plex.calls
+    assert ("GET", "/library/sections/1/refresh", {"path": r"H:\Media\Movies\One (2001)"}) in plex.calls
 
 
 def _plex(state="playing", kind="movie"):

@@ -1,7 +1,9 @@
 import { useEffect, useState } from 'react'
 import { api, type MediaDetail, type SystemStatus } from '../api'
-import { cardsFor, type Draft, Field, FORMATS, PictureSize, qualityHint, SCALE, SPEEDS } from './ProfileEditor'
-import { Button, usePoll } from './ui'
+import { Field, PictureSize } from './ProfileEditor'
+import { Button } from './ui'
+import { cardsFor, type Draft, FORMATS, qualityHint, SCALE, SPEEDS } from './profileSettings'
+import { usePoll } from './hooks'
 
 const BRAND: Record<string, string> = { nvenc: 'NVIDIA', qsv: 'Intel', vce: 'AMD' }
 const maker = (e: string) => e.split('_')[0]

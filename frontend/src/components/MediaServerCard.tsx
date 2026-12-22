@@ -1,7 +1,8 @@
 import { type FormEvent, useState } from 'react'
 import { api, type ArrFolder } from '../api'
-import { ServerForm, ServerStatus, useServer } from './ArrCard'
+import { ServerForm, ServerStatus } from './ArrCard'
 import { Button, Card, ErrorNote } from './ui'
+import { useServer } from './hooks'
 
 const INFO = {
   plex: { port: 32400, key: 'Plex token', hint: 'Plex Support explains how to find it under "Finding an authentication token / X-Plex-Token".' },

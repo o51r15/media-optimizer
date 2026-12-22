@@ -24,6 +24,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
+import chardet
 import pysubs2
 
 VADS = ("webrtc", "auditok")  # speech detectors; auditok only looks at loudness
@@ -42,7 +43,7 @@ Register = Callable[[subprocess.Popen | None], None]
 
 
 class SyncError(RuntimeError):
-    pass
+    returncode: int | None = None
 
 
 @dataclass
@@ -66,7 +67,10 @@ def version() -> str | None:
 def _run(cmd: list[str], timeout: int, register: Register | None = None,
          on_line: Callable[[str], None] | None = None) -> str:
     """The output of the program. ``on_line`` gets it line by line while the program runs."""
-    kwargs: dict = {"stdin": subprocess.DEVNULL, "stdout": subprocess.PIPE, "stderr": subprocess.STDOUT,
+    machine = Path(cmd[0]).stem.lower() == "ffprobe" or "-J" in cmd
+    stderr = subprocess.PIPE if machine and not on_line else subprocess.STDOUT
+    errors = None
+    kwargs: dict = {"stdin": subprocess.DEVNULL, "stdout": subprocess.PIPE, "stderr": stderr,
                     "env": {**os.environ, "PYTHONUTF8": "1"}}
     if sys.platform == "win32":
         kwargs["creationflags"] = 0x00004000 | 0x08000000  # BELOW_NORMAL_PRIORITY | CREATE_NO_WINDOW
@@ -88,31 +92,35 @@ def _run(cmd: list[str], timeout: int, register: Register | None = None,
             rest = []
             for line in proc.stdout:
                 text = line.decode("utf-8", errors="replace").strip()
-                if re.match(r"\w+=", text):  # ffmpeg's progress report
+                if text.startswith("#GUI#progress ") or re.match(r"\w+=", text):
                     on_line(text)
                 else:
                     rest.append(line)
             raw = b"".join(rest)
             proc.wait()
         else:
-            raw, _ = proc.communicate()
+            raw, errors = proc.communicate()
         if late.is_set():
             raise SyncError(f"{Path(cmd[0]).stem} timed out after {timeout}s")
     finally:
         timer.cancel()
         if proc.poll() is None:  # on_line failed
             proc.kill()
+            proc.wait()
         if register:
             register(None)
     text = raw.decode("utf-8", errors="replace")
     if proc.returncode != 0:
-        raise SyncError(text.strip()[-500:] or f"{Path(cmd[0]).stem} exited with code {proc.returncode}")
+        detail = errors.decode("utf-8", errors="replace") if errors else text
+        error = SyncError(detail.strip()[-500:] or f"{Path(cmd[0]).stem} exited with code {proc.returncode}")
+        error.returncode = proc.returncode
+        raise error
     return text
 
 
 def extract(ffmpeg: str, video: str, audio: dict[int, Path], subs: dict[int, Path],
             register: Register | None = None, timeout: int = 4 * 3600,
-            progress: Callable[[float], None] | None = None) -> None:
+            progress: Callable[[float], None] | None = None, check: Callable[[], None] | None = None) -> None:
     """Read the video once, writing the given audio tracks as 16 kHz WAV and text subtitles as SRT.
 
     ``progress`` is told how many seconds of the video were read."""
@@ -131,18 +139,54 @@ def extract(ffmpeg: str, video: str, audio: dict[int, Path], subs: dict[int, Pat
         key, _, value = line.partition("=")
         if key == "out_time_us" and value.isdigit():
             progress(int(value) / 1e6)
-    _run(cmd, timeout, register, read if progress else None)
+    if check:
+        check()
+    try:
+        _run(cmd, timeout, register, read if progress else None)
+    except SyncError as e:
+        if check:
+            check()  # Windows termination and a decode failure can both return 1
+        if not subs or not (audio or len(subs) > 1) or e.returncode is None or e.returncode < 0:
+            raise
+        # A malformed text track must not suppress other usable tracks.
+        if audio:
+            extract(ffmpeg, video, audio, {}, register, timeout, progress, check)
+        succeeded = bool(audio)
+        for index, dest in subs.items():
+            try:
+                extract(ffmpeg, video, {}, {index: dest}, register, timeout, check=check)
+                succeeded = True
+            except SyncError:
+                if check:
+                    check()
+                dest.unlink(missing_ok=True)
+        if not succeeded:
+            raise
+
+
+def decode_text(raw: bytes) -> str:
+    if raw.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
+        try:
+            return raw.decode("utf-16")
+        except UnicodeDecodeError as e:
+            raise SyncError("invalid UTF-16 subtitle") from e
+    try:
+        return raw.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        guess = chardet.detect(raw)
+        encoding = guess.get("encoding") if guess.get("confidence", 0) >= 0.5 else None
+        try:
+            return raw.decode(encoding or "cp1252")
+        except UnicodeDecodeError:
+            # Legacy Windows text occasionally contains undefined control bytes.
+            return raw.decode("cp1252", errors="replace")
+        except (UnicodeError, LookupError) as e:
+            raise SyncError("unknown subtitle text encoding") from e
 
 
 def load_subs(path: str | Path) -> pysubs2.SSAFile:
     raw = Path(path).read_bytes()
-    if raw.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
-        text = raw.decode("utf-16", errors="replace")
-    else:
-        try:
-            text = raw.decode("utf-8-sig")
-        except UnicodeDecodeError:
-            text = raw.decode("cp1252", errors="replace")
+    text = decode_text(raw)
     try:
         return pysubs2.SSAFile.from_string(text)
     except Exception as e:
@@ -190,15 +234,19 @@ def sync(audio: Path, source: Path, output: Path, ffmpeg: str, vad: str = DEFAUL
         reference = [str(cache)]
     else:
         reference = [str(audio), "--vad", vad, "--serialize-speech", "--ffmpeg-path", str(Path(ffmpeg).parent)]
-    offsets, scales, scores = _ffsubsync(
-        [*reference, "-i", str(feed), "-o", str(synced), "--max-offset-seconds", str(int(MAX_OFFSET_S)),
-         "--skip-infer-framerate-ratio"], register)
-    if not (offsets and scales and scores) or not synced.exists():
-        raise SyncError("no speech found in the audio, or the subtitle could not be aligned")
-
-    after = load_subs(synced)
-    if synced != output:
-        output.write_text(after.to_string("vtt"), encoding="utf-8")
+    try:
+        offsets, scales, scores = _ffsubsync(
+            [*reference, "-i", str(feed), "-o", str(synced), "--max-offset-seconds", str(int(MAX_OFFSET_S)),
+             "--skip-infer-framerate-ratio"], register)
+        if not (offsets and scales and scores) or not synced.exists():
+            raise SyncError("no speech found in the audio, or the subtitle could not be aligned")
+        after = load_subs(synced)
+        if synced != output:
+            output.write_text(after.to_string("vtt"), encoding="utf-8")
+    finally:
+        if synced != output:
+            feed.unlink(missing_ok=True)
+            synced.unlink(missing_ok=True)
     old = sorted((e.start, e.end, e.plaintext) for e in before if not e.is_comment)
     new = sorted((e.start, e.end, e.plaintext) for e in after if not e.is_comment)
     offset, scale = offsets[0], scales[0]

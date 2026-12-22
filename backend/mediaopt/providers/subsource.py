@@ -47,6 +47,13 @@ _SPECIAL = {
 }
 
 
+def _number(value) -> int:
+    try:
+        return max(0, int(value))
+    except (ValueError, TypeError, OverflowError):
+        return 0
+
+
 def _letters(text) -> str:
     return re.sub(r"[^a-z]", "", str(text or "").lower())
 
@@ -57,7 +64,7 @@ class SubSource:
     def __init__(self, db: Database, cache_dir: Path, transport: httpx.BaseTransport | None = None,
                  sleep: Callable[[float], None] = time.sleep, clock: Callable[[], float] = time.monotonic):
         self.db, self.cache_dir, self._sleep, self._clock = db, Path(cache_dir), sleep, clock
-        self._http = httpx.Client(timeout=30, transport=transport, follow_redirects=False)
+        self._http = httpx.Client(timeout=30, transport=transport, follow_redirects=False, trust_env=False)
         self._lock, self._last = threading.RLock(), float("-inf")
 
     # ---- key -------------------------------------------------------------
@@ -149,13 +156,13 @@ class SubSource:
                 return str(m["imdbId"]).removeprefix("tt").lstrip("0") == str(ids["imdb_id"])
             year = m.get("releaseYear")
             return _plain(name) in (_plain(m.get("title")), _plain(m.get("alternateTitle"))) \
-                and (tv or not q.year or not year or abs(int(year) - q.year) <= 1)
+                and (tv or not q.year or not year or abs(_number(year) - q.year) <= 1)
         searches = [{"searchType": "imdb", "imdb": f"tt{ids['imdb_id']:07d}", **kind}] if "imdb_id" in ids else []
         if _plain(name):
             searches.append({"searchType": "text", "q": _plain(name), **kind})
         for params in searches:
             answer = self._get("/movies/search", params)
-            if found := [int(m["movieId"]) for m in answer if m.get("movieId") and fits(m)]:
+            if found := [_number(m["movieId"]) for m in answer if _number(m.get("movieId")) and fits(m)]:
                 return found[:2]
         return []
 
@@ -172,8 +179,8 @@ class SubSource:
             for s in self._get("/subtitles", {"movieId": movie, "limit": 100, "sort": "popular", **ask}):
                 info = s.get("releaseInfo") or []
                 names = [str(x) for x in (info if isinstance(info, list) else [info]) if x]
-                several = int(s.get("files") or 1) > 1
-                if not s.get("subtitleId") or _letters(s.get("language")) not in wanted:
+                several = _number(s.get("files")) > 1
+                if not _number(s.get("subtitleId")) or _letters(s.get("language")) not in wanted:
                     continue
                 if (s.get("hearingImpaired") and not q.hearing_impaired) or (s.get("foreignParts") and not q.forced):
                     continue
@@ -184,10 +191,10 @@ class SubSource:
                 elif several:  # split over several discs, which does not fit one file
                     continue
                 rating = s.get("rating") if isinstance(s.get("rating"), dict) else {}
-                total = rating.get("total") or 0
+                total = _number(rating.get("total"))
                 out.append(Candidate(
                     int(s["subtitleId"]), max(names or [""], key=lambda n: release_score(q.path, n))[:200], False, True,
-                    int(s.get("downloads") or 0), 10 * (rating.get("good") or 0) / total if total else 0.0, self.id,
+                    _number(s.get("downloads")), 10 * _number(rating.get("good")) / total if total else 0.0, self.id,
                     q.language, bool(s.get("hearingImpaired")), bool(s.get("foreignParts")),
                     {"episode": [q.season, q.episode]} if tv else {}))
         yield from sorted(out, key=lambda c: (not c.forced, release_score(q.path, c.release), c.rank), reverse=True)

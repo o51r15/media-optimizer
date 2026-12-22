@@ -69,10 +69,11 @@ def test_every_password_field_says_where_it_is_kept():
 
 
 def test_app_key_order(app_env, tmp_path, monkeypatch):
+    import sys
     app, _ = app_env
     key = app.state.pool.provider._key
-    monkeypatch.setattr(secrets.sys, "frozen", True, raising=False)
-    monkeypatch.setattr(secrets.sys, "_MEIPASS", str(tmp_path), raising=False)
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(sys, "_MEIPASS", str(tmp_path), raising=False)
     assert key() is None
     (tmp_path / "opensubtitles.key").write_text("built-in\n", encoding="utf-8")
     assert key() == "built-in"
@@ -82,7 +83,7 @@ def test_app_key_order(app_env, tmp_path, monkeypatch):
     assert key() == "env"
 
 
-@pytest.mark.parametrize("name", [".gitignore", "packaging/mediaopt.spec"])
+@pytest.mark.parametrize("name", [".gitignore", "scripts/build-installer.ps1"])
 def test_the_built_in_key_is_not_uploaded(name):
     text = (ROOT / name).read_text(encoding="utf-8")
     assert "*.key" in text if name == ".gitignore" else "opensubtitles.key" in text

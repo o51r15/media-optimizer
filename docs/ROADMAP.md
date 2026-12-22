@@ -7,7 +7,7 @@ Library scanning with cache · FFprobe analysis incl. HDR/DV · rules + estimate
 1. Convert image subtitles (PGS/VobSub) to SRT with OCR, so Plex does not re-encode the video to show them. This is the next subtitle feature: until then, the check on the Convert screen can only find a text version, not make one.
 2. ~~Custom profiles and HandBrake GUI preset import~~ (done 2026-12-15).
 3. HandBrakeCLI/FFmpeg download from official sources with checksum verification.
-4. In-app updates and a signed installer. The installer itself is built; see INSTALL.md.
+4. Upgrade checks GitHub releases daily and on demand and links to the GitHub release page as of 0.1.7.8. Installer signing and automatic installation remain future work. See INSTALL.md.
 5. Authentication for remote access.
 6. Storage targets (auto-queue until free space goal), "GB saved per hour" sorting.
 7. SSIM/VMAF sample comparison.

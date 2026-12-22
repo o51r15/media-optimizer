@@ -4,7 +4,8 @@ import { useLocation, useNavigate } from 'react-router-dom'
 import { api, bytes, type Library, type Profile, type SystemStatus } from '../api'
 import ConfirmDialog from '../components/ConfirmDialog'
 import FolderPicker from '../components/FolderPicker'
-import { Bar, Button, Card, Empty, ErrorNote, Page, usePoll } from '../components/ui'
+import { Bar, Button, Card, Empty, ErrorNote, Page } from '../components/ui'
+import { usePoll } from '../components/hooks'
 
 type Scan = { library_id: number; running: boolean; paused: boolean; found: number; probed: number; cached: number; errors: number; current: string | null }
 
@@ -46,7 +47,6 @@ function EditLibraryDialog({
   // Rounded for display, so it is only saved when it was changed.
   const [minSizeStart] = useState(() => String(Number((lib.min_size_bytes / 2 ** 30).toFixed(2))))
   const [minSizeGb, setMinSizeGb] = useState(minSizeStart)
-  const [minSavingsPct, setMinSavingsPct] = useState(String(lib.min_savings_pct ?? 20))
   const [tempPath, setTempPath] = useState(lib.temp_path ?? '')
   const [recoveryPath, setRecoveryPath] = useState(lib.recovery_path ?? '')
   const [subtitleTracks, setSubtitleTracks] = useState(lib.subtitle_tracks)
@@ -70,7 +70,6 @@ function EditLibraryDialog({
         hardware,
         subtitle_tracks: subtitleTracks,
         ...(minSizeGb !== minSizeStart && { min_size_bytes: Math.max(0, Math.round(Number(minSizeGb || 0) * 2 ** 30)) }),
-        min_savings_pct: Math.max(0, Number(minSavingsPct || 0)),
         temp_path: tempPath.trim(),
         recovery_path: recoveryPath.trim(),
       })
@@ -114,9 +113,6 @@ function EditLibraryDialog({
           </Field>
           <Field label="Minimum file size (GB)">
             <input type="number" min="0" step="any" className="inp" value={minSizeGb} onChange={e => setMinSizeGb(e.target.value)} />
-          </Field>
-          <Field label="Minimum savings (%)">
-            <input type="number" min="0" max="99" step="1" className="inp" value={minSavingsPct} onChange={e => setMinSavingsPct(e.target.value)} />
           </Field>
           <Field label="Subtitle tracks in converted files" wide>
             <select className="inp" value={subtitleTracks} onChange={e => setSubtitleTracks(e.target.value as Library['subtitle_tracks'])}>
@@ -168,7 +164,6 @@ export default function Libraries() {
     const body = Object.fromEntries([...f.entries()].filter(([, v]) => v !== ''))
     act(api.post('/api/libraries', {
       ...body,
-      min_savings_pct: Number(body.min_savings_pct ?? 20),
       min_size_bytes: Math.round(Number(body.min_size_gb ?? 0) * 2 ** 30),
       min_size_gb: undefined,
       watch: f.has('watch'),
@@ -200,7 +195,6 @@ export default function Libraries() {
             <Field label="Original file protection"><select name="protection_mode" defaultValue="manual_approval" className="inp">
               {Object.entries(MODES).map(([k, v]) => <option key={k} value={k}>{v}</option>)}</select></Field>
             <Field label="Minimum file size (GB)"><input name="min_size_gb" type="number" step="0.1" defaultValue="0" className="inp" /></Field>
-            <Field label="Minimum savings (%)"><input name="min_savings_pct" type="number" defaultValue="20" className="inp" /></Field>
             <label className="md:col-span-2 flex items-center gap-2"><input name="watch" type="checkbox" /> {WATCH_LABEL}</label>
             <label className="md:col-span-2 flex items-center gap-2"><input name="auto_optimize" type="checkbox" /> {AUTO_LABEL}</label>
             <label className="md:col-span-2 flex items-center gap-2"><input name="add_synced_subtitles" type="checkbox" defaultChecked /> {SYNC_LABEL}</label>
@@ -254,10 +248,7 @@ export default function Libraries() {
                     Protection: <span className="text-fg ml-1 truncate">{MODES[l.protection_mode]}</span>
                   </div>
                   <div className="text-muted">Hardware: <span className="text-fg">{HARDWARE_MODES[l.hardware] ?? l.hardware}</span></div>
-                  <div className="text-muted">
-                    Min savings: <span className="text-fg">{l.min_savings_pct}%</span>
-                    {l.min_size_bytes > 0 ? <> · min size <span className="text-fg">{bytes(l.min_size_bytes)}</span></> : null}
-                  </div>
+                  {l.min_size_bytes > 0 && <div className="text-muted">Minimum size <span className="text-fg">{bytes(l.min_size_bytes)}</span></div>}
                 </div>
                 <label className="mt-3 flex items-center gap-2 text-xs"><input type="checkbox" checked={!!l.watch}
                   onChange={e => act(api.patch(`/api/libraries/${l.id}`, { watch: e.target.checked }))} /> {WATCH_LABEL}</label>

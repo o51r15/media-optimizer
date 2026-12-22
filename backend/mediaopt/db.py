@@ -220,6 +220,12 @@ MIGRATIONS: list[str] = [
     """
     ALTER TABLE jobs ADD COLUMN steps TEXT;
     """,
+    # 13: bind approvals to verified bytes and record actual replacement outcomes.
+    """
+    ALTER TABLE jobs ADD COLUMN verified_sha256 TEXT;
+    ALTER TABLE jobs ADD COLUMN replacement_state TEXT;
+    ALTER TABLE jobs ADD COLUMN recovered_bytes INTEGER;
+    """,
 ]
 
 

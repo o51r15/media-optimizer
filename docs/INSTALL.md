@@ -18,11 +18,17 @@ Right-click the icon to pause, quit, switch *Start with Windows* on or off, or c
 
 ![The first-start window](images/first-start.png)
 
-**HandBrakeCLI, FFmpeg and MKVToolNix.** With *Set up HandBrakeCLI, FFmpeg and MKVToolNix* ticked, setup uses copies installed for all users, else copies the ones installed for you, else downloads them with winget. MKVToolNix is only needed to keep Dolby Vision and HDR10+ with a graphics card. If HandBrakeCLI or FFmpeg are still missing, the Dashboard shows the commands to run.
+**HandBrakeCLI, FFmpeg and MKVToolNix.** With *Set up HandBrakeCLI, FFmpeg and MKVToolNix* ticked, setup checks system installations under Program Files and can ask WinGet for missing packages. The service requires machine-wide installations with their supporting libraries. Sign-in mode can also use your own programs on PATH. Older standalone copies in the app’s tools folder are no longer used. MKVToolNix is only needed to keep Dolby Vision and HDR10+ with a graphics card. If HandBrakeCLI or FFmpeg are still missing, the Dashboard shows the commands to run.
 
 ## Upgrading
 
-Run the newer setup; there is no need to uninstall. It asks to close the app, replaces the program and starts it again. Settings, history and the way it runs are kept. A conversion that was running starts again from the beginning. Before the database changes structure, a copy is saved in `C:\ProgramData\MediaOptimizer\backups`; the last five are kept.
+Starting with 0.1.7.8, Media Optimizer checks [GitHub releases](https://github.com/Amazing-Earth/media-optimizer/releases) on startup when due and every 24 hours while the app or Windows service runs. The browser can be closed. A missed check runs at the next start. Restarts and multiple browser tabs share the last result, including failures. A banner shows the new version and a link to its GitHub release page. A green dot also appears on **Upgrade**.
+
+Select **Upgrade** above the account and version, or under Application on System Status on narrow screens. Clear **Check GitHub daily** to disable scheduled checks. **Check now** works even with daily checks off and resets the 24-hour timer. The check ignores local builds, drafts and prereleases. Choose **Download on GitHub** to open the release page. Under **Assets**, select the Windows file ending in `-setup.exe`. Run it when your jobs have finished. A local build can be newer than GitHub.
+
+Before upgrading, finish pending file recovery in History and preserve any staged files, journals and backups. Run the newer setup over the existing installation. It asks to close the app, replaces the program and starts it again. Settings, history and the way it runs are kept. A conversion that was running starts again from the beginning. Before the database changes structure, a copy is saved in `C:\ProgramData\MediaOptimizer\backups`; the last five are kept.
+
+**Pending conversions.** A job created before content checks were introduced has no verified checksum. Dismiss it to keep both files and convert again for approval. If you have manually recovered a file, inspect it and preserve the backup elsewhere before choosing *Mark recovery resolved*. This stops automatic recovery for that job and leaves your files alone.
 
 **From a version with "Media Optimizer (my account)".** Until 16 December 2026 that starter ran a second copy at http://127.0.0.1:7980, with its own settings. Setup makes one app of the two, at http://127.0.0.1:7979:
 
@@ -49,7 +55,7 @@ The service can use most folders on this computer, but not those inside `C:\User
 
 ## Uninstalling
 
-Use *Installed apps* in Windows Settings. It closes the app and removes the icon, its start with Windows, and the service. You are asked whether to delete settings, history and converted files still waiting for approval; the default is to keep them. Media and kept originals are never deleted. Saved passwords and keys stay in the Windows credential store.
+Use *Installed apps* in Windows Settings. It asks the tray to shut down and waits for the service to stop. If a console or another session keeps the program open, close that instance and retry. Uninstall removes the icon, its start with Windows, and the service. You are asked whether to delete settings, history and converted files still waiting for approval; the default is to keep them. Media and kept originals are never deleted. Saved passwords and keys stay in the Windows credential store.
 
 ## If it does not start
 

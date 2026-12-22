@@ -15,15 +15,16 @@ import os
 import shutil
 import sqlite3
 import time
+import uuid
 from pathlib import Path
 
 from . import folders, jobs
 from .config import APP_NAME, Settings
 from .db import Database
+from .replace import sha256_file
 
 DB = "mediaopt.db"
 NOTICE = "moved_in"  # setting: what happened, shown once in the app
-_FILES = ("work", "journal", "cache")  # folders with files that the database refers to
 _PATHS = (("libraries", "root_path"), ("libraries", "temp_path"), ("libraries", "recovery_path"),
           ("media_files", "path"), ("jobs", "output_path"), ("subtitles", "path"), ("subtitles", "work_path"),
           ("subtitles", "output_path"), ("arr_items", "path"))
@@ -80,7 +81,7 @@ def _last_used(db: Database) -> str:
 
 def _insert(c: sqlite3.Connection, table: str, row: dict, **changes) -> int | None:
     """Add a row under a new id. None if an equal one is there."""
-    row = {k: v for k, v in {**row, **changes}.items() if k != "id"}
+    row = {k: v for k, v in {**row, **changes}.items() if k != "id" or table == "jobs"}
     cur = c.execute(f"INSERT OR IGNORE INTO {table} ({', '.join(row)}) VALUES ({', '.join('?' * len(row))})",
                     list(row.values()))
     return cur.lastrowid if cur.rowcount else None
@@ -146,9 +147,26 @@ def merge(into: Database, other: Database, drives: dict[str, str]) -> dict:
         for j in other.query("SELECT * FROM jobs ORDER BY id"):
             if j["media_id"] not in media:
                 continue
-            same = c.execute("SELECT 1 FROM jobs WHERE media_id=? AND created_at=? AND finished_at IS ?",
-                             (media[j["media_id"]], j["created_at"], j["finished_at"])).fetchone()
-            if not same and _insert(c, "jobs", j, media_id=media[j["media_id"]], profile=profile(j["profile"])):
+            same = c.execute("SELECT 1 FROM jobs WHERE media_id=? AND created_at=? AND finished_at IS ? "
+                             "AND status=? AND replacement_state IS ? AND verified_sha256 IS ?",
+                             (media[j["media_id"]], j["created_at"], j["finished_at"], j["status"],
+                              j["replacement_state"], j["verified_sha256"])).fetchone()
+            if j["status"] in jobs.ACTIVE or j["replacement_state"] in ("pending", "deferred"):
+                # Do not let either installation publish first after merging two unfinished jobs.
+                same = False
+                mid = media[j["media_id"]]
+                conflict = ("media_id=? AND (status IN "
+                            "('queued','preparing','converting','verifying','review_required','replacing') "
+                            "OR replacement_state IN ('pending','deferred'))")
+                if c.execute("SELECT 1 FROM jobs WHERE " + conflict, (mid,)).fetchone():
+                    message = "Overlapping conversions on upgrade. Inspect both outputs and backups."
+                    c.execute("UPDATE jobs SET status='failed', replacement_state='deferred', message=?, "
+                              "finished_at=datetime('now') WHERE " + conflict, (message, mid))
+                    c.execute("UPDATE media_files SET status='failed' WHERE id=?", (mid,))
+                    j = dict(j, status="failed", replacement_state="deferred", message=message,
+                             finished_at=c.execute("SELECT datetime('now')").fetchone()[0])
+            if not same and _insert(c, "jobs", j, media_id=media[j["media_id"]],
+                                    profile=profile(j["profile"])):
                 count["conversions"] += 1
                 if j["status"] in jobs.ACTIVE:
                     c.execute("UPDATE media_files SET status=? WHERE id=?", (j["status"], media[j["media_id"]]))
@@ -158,21 +176,78 @@ def merge(into: Database, other: Database, drives: dict[str, str]) -> dict:
     return count
 
 
-def _move_files(old: Path, new: Path) -> None:
-    """Move helper files over. What an earlier, unfinished run moved is already there."""
-    for top in _FILES:
-        for f in sorted((old / top).rglob("*")):
-            target = new / f.relative_to(old)
-            if f.is_file() and not target.exists():
+def _copy_helpers(old: Path, main: Path, a: Database) -> list[tuple[str, str]]:
+    """An imported work file must never alias an existing job or future job-N output."""
+    paths = []
+    for top in ("work", "cache"):
+        src, dst = old / top, main / top
+        if dst.exists() or (main / DB).exists() and any(src.glob("job-*")):
+            dst = dst / ("import-" + uuid.uuid4().hex)
+        paths.append((str(src), str(dst)))
+        for f in src.rglob("*"):
+            if f.is_file():
+                target = dst / f.relative_to(src)
                 target.parent.mkdir(parents=True, exist_ok=True)
-                part = target.with_name(target.name + ".moving")
-                shutil.copy2(f, part)
-                os.replace(part, target)
-    for f in (new / "journal").glob("*.json"):  # unfinished replacements name their files
-        data = json.loads(f.read_text(encoding="utf-8"))
-        changed = {k: (isinstance(v, str) and _new_path(v, str(old), str(new))) or v for k, v in data.items()}
-        if changed != data:
-            f.write_text(json.dumps(changed), encoding="utf-8")
+                with f.open("rb") as source, target.open("xb") as output:
+                    shutil.copyfileobj(source, output, 1024 * 1024)
+                if sha256_file(str(f)) != sha256_file(str(target)):
+                    raise OSError(f"could not verify imported file {target}")
+    paths.append((str(old), str(main)))
+    for src, dst in paths:
+        replace_paths(a, src, dst)
+    return paths
+
+
+def _journals(old: Path, main: Path, paths: list[tuple[str, str]], offset: int, db: Database) -> list[dict]:
+    records = []
+    for f in sorted((old / "journal").glob("*.json")):
+        record = json.loads(f.read_text(encoding="utf-8"))
+        if record["id"] != f.stem:
+            raise ValueError(f"unrecognised journal {f.name}")
+        if (main / "journal" / f.name).exists():
+            record["id"] = uuid.uuid4().hex
+        if record["job_id"]:
+            record["job_id"] += offset
+            if not db.one("SELECT 1 FROM jobs WHERE id=?", (record["job_id"],)):
+                raise ValueError(f"unmatched conversion in journal {f.name}")
+        for k, v in record.items():
+            if isinstance(v, str):
+                for src, dst in paths:
+                    if changed := _new_path(v, src, dst):
+                        record[k] = changed
+                        break
+        records.append(record)
+    return records
+
+
+def _finish_import(old: Path, main: Path) -> str | None:
+    """After the database swap, replay the exact journal map even if setup was interrupted."""
+    if not (main / DB).is_file():
+        return None
+    conn = sqlite3.connect(main / DB, isolation_level=None)
+    try:
+        if not conn.execute("SELECT 1 FROM sqlite_master WHERE name='pending_import'").fetchone():
+            return None
+        folder, stamp, records, text = conn.execute("SELECT * FROM pending_import").fetchone()
+        if Path(folder) != old:
+            raise RuntimeError("finish the previous account migration first")
+        for data in json.loads(records):
+            target = main / "journal" / (data["id"] + ".json")
+            target.parent.mkdir(parents=True, exist_ok=True)
+            if target.exists():
+                if json.loads(target.read_text(encoding="utf-8")) != data:
+                    raise FileExistsError(target)
+                continue
+            tmp = target.with_suffix(".importing")
+            tmp.write_text(json.dumps(data), encoding="utf-8")
+            os.replace(tmp, target)
+        for end in ("-wal", "-shm", ""):
+            if (f := old / f"{DB}{end}").exists():
+                f.rename(old / f"mediaopt-moved-{stamp}.db{end}")
+        conn.execute("DROP TABLE pending_import")
+        return text
+    finally:
+        conn.close()
 
 
 def bring_in_mine(settings: Settings) -> str | None:
@@ -184,16 +259,18 @@ def bring_in_mine(settings: Settings) -> str | None:
 def bring_in(old: Path, main: Path, drives: dict[str, str] | None = None) -> str | None:
     """Returns what happened, in words for the user, or None if there was nothing to do."""
     source = old / DB
-    if not source.is_file() or old.resolve() == main.resolve():
+    if old.resolve() == main.resolve():
         return None
+    resumed = _finish_import(old, main)
+    if resumed or not source.is_file():
+        return resumed
     (main / "backups").mkdir(parents=True, exist_ok=True)
-    stamp = time.strftime("%Y%m%d-%H%M%S")
+    stamp = time.strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:8]
     mine, theirs = main / "backups" / f"my-account-{stamp}.db", main / "backups" / f"service-{stamp}.db"
     _save(source, mine)
     had_main = (main / DB).is_file()
     if had_main:
         _save(main / DB, theirs)
-    _move_files(old, main)
 
     build = [main / f"moving-{n}.db" for n in ("a", "b")]
     for f in build:
@@ -204,10 +281,18 @@ def bring_in(old: Path, main: Path, drives: dict[str, str] | None = None) -> str
     b = None
     result = a
     try:
-        replace_paths(a, str(old), str(main))
+        paths = _copy_helpers(old, main, a)
+        offset = 0
         if had_main:
             shutil.copy2(theirs, build[1])
             b = Database(build[1])
+            # Preserve the service's IDs regardless of which settings win. Shift
+            # imported IDs above its entire range, including in unfinished journals.
+            offset = b.one("SELECT COALESCE(MAX(id),0) n FROM jobs")["n"]
+            if offset:
+                with a.tx() as c:
+                    c.execute("UPDATE jobs SET id=-id")
+                    c.execute("UPDATE jobs SET id=?-id", (offset,))
         if _is_empty(a) and b and not _is_empty(b):
             result, text = b, "The copy you started by hand had no libraries, so the settings of the background " \
                               "service are used."
@@ -223,6 +308,9 @@ def bring_in(old: Path, main: Path, drives: dict[str, str] | None = None) -> str
         text += f" Copies of the earlier data are in {main / 'backups'}."
         result.execute("INSERT OR REPLACE INTO settings(key, value) VALUES (?,?)", (NOTICE, json.dumps(text)))
         result.event("info", "system", text)
+        records = _journals(old, main, paths, offset, result)
+        result.execute("CREATE TABLE pending_import (folder TEXT, stamp TEXT, journals TEXT, notice TEXT)")
+        result.execute("INSERT INTO pending_import VALUES (?,?,?,?)", (str(old), stamp, json.dumps(records), text))
         result.execute("PRAGMA wal_checkpoint(TRUNCATE)")
     finally:
         a.close()
@@ -234,8 +322,4 @@ def bring_in(old: Path, main: Path, drives: dict[str, str] | None = None) -> str
     for f in build:
         for end in ("", "-wal", "-shm"):
             Path(f"{f}{end}").unlink(missing_ok=True)
-    # Last: with this name the old copy is not brought in again.
-    for end in ("-wal", "-shm", ""):
-        if (f := old / f"{DB}{end}").exists():
-            f.rename(old / f"mediaopt-moved-{stamp}.db{end}")
-    return text
+    return _finish_import(old, main)

@@ -67,7 +67,7 @@ class Plex(MediaServer):
         """Look again at one folder. False if no Plex library covers it."""
         found = [key for key, roots, _ in self._sections() if any(pathmap.contains(r, folder) for r in roots)]
         for key in found:
-            self._call("POST", f"/library/sections/{key}/refresh", params={"path": folder})
+            self._call("GET", f"/library/sections/{key}/refresh", params={"path": folder})
         return bool(found)
 
     def _parts(self, section: str, episodes: bool, **extra) -> Iterator[tuple[dict, dict]]:

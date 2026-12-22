@@ -9,8 +9,8 @@ from pathlib import Path
 import pytest
 from conftest import ROOT
 
+from mediaopt import config, engines, secrets
 from mediaopt import db as db_mod
-from mediaopt import engines
 from mediaopt.config import Settings
 from mediaopt.db import MIGRATIONS, Database, NewerDatabase
 from mediaopt.engines import subsync
@@ -62,7 +62,7 @@ def test_older_app_refuses_a_newer_database(tmp_path):
 
 def test_packaged_program_paths(tmp_path, monkeypatch):
     exe = tmp_path / "MediaOptimizer.exe"
-    tool = tmp_path / "tools" / ("ffmpeg.exe" if os.name == "nt" else "ffmpeg")
+    tool = tmp_path / "_internal" / ("ffmpeg.exe" if os.name == "nt" else "ffmpeg")
     tool.parent.mkdir()
     tool.write_bytes(b"")
     monkeypatch.delenv("MEDIAOPT_WEB_DIR", raising=False)
@@ -75,6 +75,46 @@ def test_packaged_program_paths(tmp_path, monkeypatch):
     monkeypatch.setattr(subsync, "_run", lambda cmd, *a: seen.append(cmd) or "")
     subsync._ffsubsync(["a", "b"], None)
     assert seen == [[str(exe), "--ffsubsync", "a", "b"]]
+
+
+def test_embedded_packaged_program_paths(tmp_path, monkeypatch):
+    root = tmp_path / "MediaOptimizer"
+    py_exe = root / "python" / "python.exe"
+    py_exe.parent.mkdir(parents=True)
+    py_exe.write_bytes(b"")
+    pyw_exe = root / "python" / "pythonw.exe"
+    pyw_exe.write_bytes(b"")
+    (root / config.MARKER).write_text('{"runtime":"embed","python":"3.12.10"}', encoding="utf-8")
+    (root / "web").mkdir()
+    bin_dir = root / "bin"
+    bin_dir.mkdir()
+    tool_name = "dovi_tool.exe" if os.name == "nt" else "dovi_tool"
+    dovi = bin_dir / tool_name
+    dovi.write_bytes(b"")
+    (bin_dir / "opensubtitles.key").write_text("test-key-123\n", encoding="utf-8")
+
+    monkeypatch.delenv("MEDIAOPT_DATA_DIR", raising=False)
+    monkeypatch.delenv("MEDIAOPT_SERVICE", raising=False)
+    monkeypatch.delenv("MEDIAOPT_WEB_DIR", raising=False)
+    monkeypatch.setattr(sys, "frozen", False, raising=False)
+    monkeypatch.setattr(sys, "executable", str(py_exe))
+    monkeypatch.setattr(config.sys, "platform", "win32")
+    monkeypatch.setenv("PROGRAMDATA", "P")
+    monkeypatch.setenv("LOCALAPPDATA", "L")
+
+    assert config.is_packaged() is True
+    assert config.app_root() == root.resolve()
+    assert config.default_data_dir().parts[0] == "P"
+    assert Settings().web_dir == root.resolve() / "web"
+    assert engines.find_executable("dovi_tool") == str(dovi.resolve())
+    assert secrets.built_in("opensubtitles") == "test-key-123"
+    assert config.cli_command("run") == [str(py_exe), "-m", "mediaopt", "run"]
+    if os.name == "nt":
+        assert config.cli_command("tray", "--quiet", gui=True) == [str(pyw_exe), "-m", "mediaopt", "tray", "--quiet"]
+    seen = []
+    monkeypatch.setattr(subsync, "_run", lambda cmd, *a: seen.append(cmd) or "")
+    subsync._ffsubsync(["a", "b"], None)
+    assert seen == [[str(py_exe), "-W", "ignore::RuntimeWarning", "-m", "ffsubsync.ffsubsync", "a", "b"]]
 
 
 def test_service_explains_mapped_drives(app_env, monkeypatch):
@@ -96,7 +136,7 @@ def test_command_line():
 
 
 @pytest.mark.skipif(not shutil.which("powershell"), reason="Windows PowerShell only")
-def test_engine_setup_copies_this_users_programs(tmp_path):
+def test_engine_setup_rejects_user_path_programs(tmp_path):
     """Runs the real script with a PATH that has only stand-in programs, and no winget."""
     mine = tmp_path / "mine"
     mine.mkdir()
@@ -104,18 +144,13 @@ def test_engine_setup_copies_this_users_programs(tmp_path):
         (mine / f"{name}.exe").write_bytes(name.encode())
     script = (ROOT / "packaging" / "setup-engines.ps1").read_text(encoding="utf-8")
     # Pretend nothing is installed for all users, whatever this computer has.
-    script = script.replace("if (Test-Path -LiteralPath $file) { return $file }", "")
+    script = script.replace("$manager = Find-PackageManager", "$manager = $null")
+    script = script.replace("if (Find-ForAllUsers $_)", "if ($false)")
     (tmp_path / "s.ps1").write_text(script, encoding="utf-8")
     system = Path(os.environ["SystemRoot"]) / "System32"
     env = {**os.environ, "PATH": f"{mine};{system};{system / 'WindowsPowerShell' / 'v1.0'}"}
     cmd = ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(tmp_path / "s.ps1"), "-ToolsDir",
            str(tmp_path / "my tools")]
     r = subprocess.run(cmd, env=env, capture_output=True, text=True)
-    assert r.returncode == 0, r.stdout + r.stderr
-    assert {f.name: f.read_bytes() for f in (tmp_path / "my tools").iterdir()} == {
-        "HandBrakeCLI.exe": b"HandBrakeCLI", "ffmpeg.exe": b"ffmpeg", "ffprobe.exe": b"ffprobe"}
-    assert subprocess.run(cmd, env=env, capture_output=True, text=True).stdout.count("found") == 2
-    (mine / "ffprobe.exe").unlink()
-    shutil.rmtree(tmp_path / "my tools")
-    r = subprocess.run(cmd, env=env, capture_output=True, text=True)
+    assert not (tmp_path / "my tools").exists()
     assert r.returncode == 1 and "Gyan.FFmpeg: could not be installed" in r.stdout

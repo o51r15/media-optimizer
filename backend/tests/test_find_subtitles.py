@@ -3,6 +3,7 @@ import base64
 import hashlib
 import io
 import json
+import os
 import zipfile
 from pathlib import Path
 
@@ -386,7 +387,8 @@ def test_what_was_added_is_shown(app_env, library, monkeypatch):
     monkeypatch.setattr(opener, "available", lambda x: False)
     assert client.post(url + "open").status_code == 409
     monkeypatch.setattr(opener, "available", lambda x: True)
-    assert client.post(url + "open").status_code == 200 and ran == [f'explorer.exe /select,"{s["path"]}"']
+    explorer = os.path.join(os.environ.get("SystemRoot", "C:/Windows"), "explorer.exe")
+    assert client.post(url + "open").status_code == 200 and ran == [f'"{explorer}" /select,"{s["path"]}"']
     assert client.post(url + "refresh").json() == {"asked": ["Plex"]}
     assert server.calls[-1][1] == "/library/sections/1/refresh"
     assert client.put(url + "embed", json={"embed": True}).status_code == 200

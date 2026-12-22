@@ -9,7 +9,7 @@ from conftest import HAVE_ENGINES
 from test_e2e import _media, _run_next, _setup
 
 from mediaopt import subtracks
-from mediaopt.engines import subsync
+from mediaopt.engines import find_executable, subsync
 from mediaopt.engines.ffprobe import AudioTrack, MediaInfo, SubtitleTrack, probe
 from mediaopt.engines.verify import verify_output
 
@@ -81,7 +81,8 @@ def test_failed_sync_or_remux_does_not_fail_the_job(app_env, library, monkeypatc
     def broken(*a, **k):
         raise RuntimeError("disk trouble")
     monkeypatch.setattr(subtracks, "add_to_video", broken)
-    _, _, job, info = _convert(app_env, library, "Embedded Subs")
+    _, _, job, info = _convert(app_env, library, "Embedded Subs", protection_mode="auto_recovery")
+    assert "Check the converted file before approving" in job["message"]
     assert len(info.subtitles) == 1 and "could not be added" in job["message"] and "disk trouble" in job["log"]
 
 
@@ -103,6 +104,96 @@ def test_remux_changes_only_the_subtitles(library, tmp_path):
         assert (after.hdr, after.chapter_count, after.audio) == (info.hdr, info.chapter_count, info.audio)
         assert after.subtitles[:-1] == info.subtitles
         assert (after.subtitles[-1].title, after.subtitles[-1].language) == (added.title, "fra")
+
+
+def _sparse_pgs(path):
+    """A tiny picture at three minutes, followed by a clear screen."""
+    import struct
+
+    def segment(t, kind, data=b""):
+        return struct.pack(">2sIIBH", b"PG", t * 90000, 0, kind, len(data)) + data
+    screen = struct.pack(">HHB", 80, 80, 0x10)
+    image = b"\x01\x01\x00\x00" * 2  # two white pixels and an end-of-line, twice
+    path.write_bytes(
+        segment(180, 0x16, screen + bytes.fromhex("0000 80 00 00 01 0000 00 00 0001 0001"))
+        + segment(180, 0x17, bytes.fromhex("01 00 0001 0001 0002 0002"))
+        + segment(180, 0x14, bytes.fromhex("00 00 01 eb 80 80 ff"))
+        + segment(180, 0x15, bytes.fromhex("0000 00 c0 00000c 0002 0002") + image)
+        + segment(180, 0x80)
+        + segment(181, 0x16, screen + bytes.fromhex("0001 00 00 00 00"))
+        + segment(181, 0x80)
+    )
+
+
+@needs_engines
+@pytest.mark.parametrize("picture", [False, True])
+def test_sparse_original_does_not_delay_synced_lines(tmp_path, picture):
+    if not find_executable("mkvmerge"):
+        pytest.skip("needs MKVToolNix")
+    rare, full, video = tmp_path / "rare.srt", tmp_path / "full.srt", tmp_path / "movie.mkv"
+    if picture:
+        rare = tmp_path / "rare.sup"
+        _sparse_pgs(rare)
+    else:
+        rare.write_text("1\n00:03:00,000 --> 00:03:01,000\nRare\n", encoding="utf8")
+    times = list(range(2, 350, 2))
+
+    def stamp(t):
+        return f"00:{t // 60:02}:{t % 60:02},000"
+    full.write_text("".join(f"{i}\n{stamp(t)} --> {stamp(t + 1)}\nLine {i}\n\n"
+                            for i, t in enumerate(times, 1)), encoding="utf8")
+    subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=size=80x80:r=10:d=360",
+                    *(["-itsoffset", "180"] if picture else []), "-i", str(rare), "-map", "0", "-map", "1",
+                    "-c:v", "libx264", "-preset", "ultrafast",
+                    "-g", "20", "-c:s", "copy", str(video)], check=True)
+    added = subtracks.Outcome("full", "eng", "English (synced)", file=full)
+    seen = []
+    subtracks.add_to_video(None, None, video, [added], None, "2026-12-20; A & B", lambda p, _: seen.append(p))
+    info = probe(str(video))[0]
+    assert info.converted == ("2026-12-20", "A & B")
+    assert len(info.subtitles) == 2 and info.subtitles[1].title == added.title
+    assert any(0 < p <= 0.7 for p in seen) and any(p > 0.7 for p in seen)
+    packets = subprocess.check_output(["ffprobe", "-v", "error", "-show_entries", "packet=stream_index,pts_time",
+                                       "-of", "csv=p=0", str(video)], text=True)
+    clock, delivered, original = 0, [], []
+    for line in packets.splitlines():
+        index, pts, *_ = line.split(",")
+        if index == "0":
+            clock = float(pts)
+        if index == "1":
+            original.append(float(pts))
+        if index == "2":
+            delivered.append(float(pts))
+            assert abs(clock - float(pts)) < 1
+    assert original == ([180, 181] if picture else [180])
+    assert info.subtitles[0].codec == ('hdmv_pgs_subtitle' if picture else 'subrip')
+    assert delivered == times
+    assert not list(tmp_path.glob("*.xml"))
+
+
+@pytest.mark.parametrize("late, problem", [(True, "late"), (False, "1 of 2")])
+def test_reject_bad_packet_delivery_before_replacing_work_file(tmp_path, monkeypatch, late, problem):
+    video, srt = tmp_path / "clip.mkv", tmp_path / "sub.srt"
+    video.write_bytes(b"handbrake")
+    srt.write_text("1\n00:00:01,000 --> 00:00:02,000\nHi\n\n2\n00:00:03,000 --> 00:00:04,000\nBye\n")
+    added = subtracks.Outcome("subtitle", "eng", "English", file=srt)
+    raw = {"streams": [{"index": 0, "codec_type": "video"}, {"index": 1, "codec_type": "subtitle"}]}
+    monkeypatch.setattr(subtracks, "probe", lambda *_: (MediaInfo(duration_s=360), raw))
+    monkeypatch.setattr(subtracks, "find_executable", lambda name, *_: None if name == "mkvmerge" else name)
+
+    def fake_run(cmd, timeout, register, read):
+        if cmd[0] == "ffmpeg":
+            Path(cmd[-1]).write_bytes(b"bad")
+        else:
+            read("stream_index=1|pts_time=1.0")
+            read("stream_index=0|pts_time=180.0")
+            if late:
+                read("stream_index=1|pts_time=3.0")
+
+    monkeypatch.setattr(subsync, "_run", fake_run)
+    with pytest.raises(subtracks.SubtitleError, match=problem):
+        subtracks.add_to_video(None, None, video, [added], None)
+    assert video.read_bytes() == b"handbrake" and not (tmp_path / "clip-subs.mkv").exists()
 
 
 def test_find_sources(tmp_path):
@@ -137,7 +228,7 @@ def test_verify_counts_added_tracks(monkeypatch, tmp_path):
                         subtitles=[SubtitleTrack("subrip", x, False, False) for x in langs])
         monkeypatch.setattr("mediaopt.engines.verify.probe", lambda *a: (out, {}))
         monkeypatch.setattr("mediaopt.engines.verify.decode_check", lambda *a, **k: (True, ""))
-        return verify_output(src, 100, str(f), {}, 0, added_subtitles=added).ok
+        return verify_output(src, 100, str(f), {}, added_subtitles=added).ok
     assert check(["eng", "ger"], ["deu"]) and check(["eng"], [])
     assert not check(["eng"], ["deu"])  # missing
     assert not check(["eng", "fra"], ["deu"])  # wrong language

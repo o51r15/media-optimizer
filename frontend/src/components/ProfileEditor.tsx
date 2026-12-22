@@ -1,48 +1,14 @@
 import { X } from 'lucide-react'
 import { type FormEvent, type ReactNode, useEffect, useState } from 'react'
 import { api, bytes, type SystemStatus } from '../api'
-import { Button, Card, ErrorNote, usePoll } from './ui'
+import { Button, Card, ErrorNote } from './ui'
+import { type Draft, type DecodeSpeeds, FORMATS, SCALE, SPEEDS, cardsFor, qualityHint } from './profileSettings'
+import { usePoll } from './hooks'
 
-export type Draft = {
-  name: string; description: string; codec: 'hevc' | 'av1' | 'h264'; encoder: string
-  quality: number; hw_quality: number; encoder_preset: string; bit_depth: 8 | 10; max_height: number | null; max_width: number | null
-  crop_mode: string; hdr: 'keep' | 'skip'; audio: 'keep' | 'convert_lossless'; audio_encoder: string; audio_bitrate: number
-  audio_languages: string[]; subtitle_languages: string[]; keep_chapters: boolean; container: string
-  min_savings_pct: number | null; decoding: 'auto' | 'gpu' | 'cpu'
-}
 type Preview = {
   command: string; encoder: string; uses: 'cpu' | 'gpu'; decodes_on: 'cpu' | 'gpu'; warnings: string[]
   example: { from: number; to: number }
 }
-export type DecodeSpeeds = Record<string, { cpu_fps: number; gpu_fps: number }>
-
-export const FORMATS = { hevc: 'H.265', av1: 'AV1', h264: 'H.264' }
-/** Usual value, lowest and highest on the slider, and how many steps make a clear difference. */
-export const SCALE = {
-  hevc: { cpu: [22, 14, 34], gpu: [26, 16, 38], step: 3 },
-  h264: { cpu: [20, 14, 32], gpu: [23, 14, 36], step: 3 },
-  av1: { cpu: [28, 16, 50], gpu: [30, 18, 50], step: 5 },
-} as const
-
-export const NEW_PROFILE: Draft = {
-  name: '', description: '', codec: 'hevc', encoder: 'auto', quality: 22, hw_quality: 26, encoder_preset: 'medium',
-  bit_depth: 10, max_height: null, max_width: null, crop_mode: 'conservative', hdr: 'keep', audio: 'keep', audio_encoder: 'eac3',
-  audio_bitrate: 640, audio_languages: [], subtitle_languages: [], keep_chapters: true, container: 'av_mkv',
-  min_savings_pct: null, decoding: 'auto',
-}
-
-/** The editable part of any profile, built-in ones included. */
-export function toDraft(p: Record<string, unknown>): Draft {
-  const known = Object.fromEntries(Object.keys(NEW_PROFILE).filter(k => p[k] !== undefined).map(k => [k, p[k]]))
-  return { ...NEW_PROFILE, ...known }
-}
-
-export const SPEEDS = [['slowest', 'Slowest'], ['slower', 'Slower'], ['slow', 'Slow'], ['medium', 'Medium'], ['fast', 'Fast'], ['faster', 'Faster'], ['veryfast', 'Fastest']] as const
-
-/** Graphics encoders that passed the test here and make this format. */
-export const cardsFor = (d: Pick<Draft, 'codec' | 'bit_depth'>, verified: string[]) =>
-  verified.filter(e => e.includes(d.codec === 'hevc' ? 'h265' : d.codec) && (d.bit_depth === 10) === e.endsWith('10bit'))
-
 const SIZES = [['2160', '4K (2160p)', 3840], ['1440', '1440p', 2560], ['1080', '1080p', 1920], ['720', '720p', 1280], ['576', '576p', 1024], ['480', '480p', 854]] as const
 
 /** The largest picture size. Nothing is ever made larger. */
@@ -63,13 +29,6 @@ export function PictureSize({ d, set, original }: { d: Draft; set: (c: Partial<D
     {free && <label className="flex items-center gap-2 text-xs text-muted">Width
       <input type="number" className="inp w-24" min={320} max={7680} step={2} value={d.max_width || ''} onChange={e => set({ max_width: Number(e.target.value) })} /> pixels. The height follows.</label>}
     <span className="text-xs text-muted">Smaller videos keep their size.</span></div>
-}
-
-export function qualityHint(value: number, usual: number, step: number) {
-  const n = (usual - value) / step
-  return n >= 1.3 ? 'Very close to the original. Large files.' : n >= 0.5 ? 'High quality. Larger files.'
-    : n > -0.5 ? 'Balanced. A good place to start.' : n > -1.3 ? 'Smaller files. Some detail is lost.'
-      : 'Smallest files. Loss is easy to see.'
 }
 
 export default function ProfileEditor({ initial, editKey, notes, onDone, onCancel }: {
@@ -195,12 +154,6 @@ export default function ProfileEditor({ initial, editKey, notes, onDone, onCance
           {languagePicker('subtitle_languages', 'Subtitle languages to keep')}
           <label className="flex items-center gap-2"><input type="checkbox" checked={d.keep_chapters} onChange={e => set({ keep_chapters: e.target.checked })} /> Keep chapters</label>
         </Grid></Card>
-
-        <Card title="When it is worth it">
-          <label className="flex items-center gap-2"><input type="checkbox" checked={d.min_savings_pct !== null} onChange={e => set({ min_savings_pct: e.target.checked ? 20 : null })} /> Use its own minimum savings instead of the library's</label>
-          {d.min_savings_pct !== null && <label className="flex items-center gap-2 mt-3 ml-5">At least
-            <input type="number" className="inp w-20" min={0} max={95} required value={d.min_savings_pct} onChange={e => set({ min_savings_pct: Number(e.target.value) })} /> % smaller</label>}
-        </Card>
       </div>
 
       <div className="space-y-4 xl:sticky xl:top-0 min-w-0">

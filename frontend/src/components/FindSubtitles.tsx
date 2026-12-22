@@ -1,12 +1,13 @@
 import { useEffect, useRef, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { api, type MediaDetail, mediaName, type Subtitle, type SubtitleSource } from '../api'
-import { useMyLanguages } from './MyLanguages'
 import { SubtitleCredit } from './SubtitleSources'
 import AddSubtitleFile from './AddSubtitleFile'
 import AddedSubtitle from './AddedSubtitle'
-import SubtitleProgress, { WORKING } from './SubtitleProgress'
-import { Button, ErrorNote, usePoll } from './ui'
+import SubtitleProgress from './SubtitleProgress'
+import { Button, ErrorNote } from './ui'
+import { useMyLanguages, usePoll } from './hooks'
+import { WORKING } from './progressText'
 
 type Found = {
   number: number; source: string; source_name: string; release: string; exact: boolean; downloads: number; rating: number

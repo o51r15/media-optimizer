@@ -59,10 +59,13 @@ def _end_children_with_us() -> None:
 
 
 def make_server(settings: Settings) -> uvicorn.Server:
+    if settings.host.lower() not in ("127.0.0.1", "localhost", "::1"):
+        raise SystemExit("Refusing to listen outside localhost. Use 127.0.0.1, localhost or ::1.")
     if sys.platform == "win32":
         _end_children_with_us()
     return uvicorn.Server(uvicorn.Config(create_app(settings), host=settings.host, port=settings.port,
-                                         log_level="info", access_log=False, timeout_graceful_shutdown=5))
+                                         log_level="info", proxy_headers=False, access_log=False,
+                                         timeout_graceful_shutdown=5))
 
 
 def _run_hidden() -> None:
@@ -71,8 +74,16 @@ def _run_hidden() -> None:
     settings = Settings()
     settings.ensure_dirs()
     pipe = sys.stdin.buffer
+    progress = sys.stdout if os.environ.pop("MEDIAOPT_TRAY_PROGRESS", "") == "1" else None
     log_to_file(settings.logs_dir / "app.log")
     server = make_server(settings)
+    if progress is not None:
+        import json
+
+        def report(title: str, done: int, total: int) -> None:
+            print(json.dumps([title, done, total]), file=progress, flush=True)
+
+        server.config.app.state.pool.on_recovery = report
 
     def wait() -> None:
         pipe.read()
@@ -85,6 +96,9 @@ def main() -> None:
     if getattr(sys, "frozen", False) and Path(sys.executable).stem == "MediaOptimizerTray":
         from .tray import main as tray
         return tray(sys.argv[1:])
+    if sys.argv[1:2] == ["tray"] and sys.platform == "win32":
+        from .tray import main as tray
+        return tray(sys.argv[2:])
     if sys.argv[1:2] == ["--ffsubsync"]:
         return _ffsubsync(sys.argv[2:])
     if sys.argv[1:] == ["--version"]:
@@ -107,10 +121,6 @@ def main() -> None:
         os.environ.pop("MEDIAOPT_PORT", None)  # the old starter asked for its own address
         return os.startfile(icon)
     settings = Settings()
-    local = settings.host in ("127.0.0.1", "localhost", "::1")
-    if not local and os.environ.get("MEDIAOPT_ALLOW_REMOTE") != "1":
-        sys.exit("Refusing to listen on a non-local address without authentication. "
-                 "Set MEDIAOPT_ALLOW_REMOTE=1 to override (see docs/SECURITY.md).")
     print(f"Media Optimizer on http://{settings.host}:{settings.port}  (data: {settings.data_dir})")
     make_server(settings).run()
 

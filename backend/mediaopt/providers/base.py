@@ -16,6 +16,7 @@ from __future__ import annotations
 import codecs
 import os
 import re
+import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -100,7 +101,11 @@ def decode(data: bytes, language: str) -> str:
 
 def save_srt(data: bytes, extension: str, language: str, target: Path) -> Path:
     """Write a downloaded text subtitle as UTF-8 SRT. Refuses anything that is not one."""
+    if len(data) > MAX_SUBTITLE_BYTES:
+        raise UnusableFile("subtitle exceeds the download limit")
     text = decode(data, language)
+    if re.search(r"(?i)<(?:!doctype\s+html|html|body|head)(?:\s|>)", text):
+        raise UnusableFile("received an HTML page instead of a subtitle")
     try:
         subs = pysubs2.SSAFile.from_string(text)
     except Exception:
@@ -110,9 +115,12 @@ def save_srt(data: bytes, extension: str, language: str, target: Path) -> Path:
     if extension != ".srt" or subs.format != "srt":
         text = subs.to_string("srt")
     target.parent.mkdir(parents=True, exist_ok=True)
-    part = target.with_suffix(".part")
-    part.write_text(text, encoding="utf-8", newline="")
-    os.replace(part, target)
+    part = target.with_suffix(f".{uuid.uuid4().hex}.part")
+    try:
+        part.write_text(text, encoding="utf-8", newline="")
+        os.replace(part, target)
+    finally:
+        part.unlink(missing_ok=True)
     return target
 
 

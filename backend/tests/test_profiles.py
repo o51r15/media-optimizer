@@ -84,7 +84,7 @@ def test_profile_in_use(app_env, tmp_path):
                "height, video_codec, audio_codecs, probe_json) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
                (lib["id"], "x", "x", 3 * 10**9, 1, 7200, 3_333_333, 1920, 1080, "h264", "ac3", "{}"))
     client.put(f"/api/profiles/{key}", json={"name": "mine", "min_savings_pct": 90})
-    assert db.one("SELECT status FROM media_files")["status"] == "skipped"
+    assert db.one("SELECT status FROM media_files")["status"] == "eligible"  # no hidden profile cutoff
     client.put(f"/api/profiles/{key}", json={"name": "mine", "min_savings_pct": 1})
     assert db.one("SELECT status FROM media_files")["status"] == "eligible"
     client.post("/api/queue", json={"media_ids": [1]})

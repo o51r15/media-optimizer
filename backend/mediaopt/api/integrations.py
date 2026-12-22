@@ -72,13 +72,13 @@ def build_router(hub: Integrations, create_library: Callable[[str, str, str], di
         local = os.path.normpath(body.local.strip())
         if not os.path.isabs(local) or not os.path.isdir(local):
             raise HTTPException(400, f"folder not found on this computer: {local}")
-        run(lambda: hub.set_mapping(app, body.remote, local))
         library = None
         if body.add_library:
             if app not in arr.APPS:
                 raise HTTPException(400, "libraries can only be added from Radarr or Sonarr")
             name = pathmap.last_name(body.remote) or arr.APPS[app].name
             library = create_library(name, arr.APPS[app].kind, local)
+        run(lambda: hub.set_mapping(app, body.remote, local))
         return {"ok": True, "library": library}
 
     @r.post("/api/integrations/{app}/names")

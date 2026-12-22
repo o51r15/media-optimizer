@@ -2,14 +2,15 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/images/readme/hero-dark.svg" />
     <source media="(prefers-color-scheme: light)" srcset="docs/images/readme/hero-light.svg" />
-    <img src="docs/images/readme/hero-dark.svg" width="100%" alt="Media Optimizer: a smaller movie and TV library, with Dolby Vision and HDR10+ kept" />
+    <img src="docs/images/readme/hero-dark.svg" width="100%" alt="Media Optimizer by Amazing-Earth: a smaller movie and TV library, with Dolby Vision and HDR10+ kept" />
   </picture>
 </p>
 
 <p align="center">
+  <a href="https://github.com/Amazing-Earth"><img src="https://img.shields.io/badge/By-Amazing--Earth-F59E0B?style=for-the-badge&labelColor=0b0f19" alt="By Amazing-Earth" /></a>
   <img src="https://img.shields.io/badge/Windows-11-22D3EE?style=for-the-badge&labelColor=0b0f19" alt="Windows 11" />
   <a href="LICENSE"><img src="https://img.shields.io/badge/Licence-GPL--3.0-8B5CF6?style=for-the-badge&labelColor=0b0f19" alt="Licence: GPL-3.0" /></a>
-  <img src="https://img.shields.io/badge/Status-0.1.7.1-EC4899?style=for-the-badge&labelColor=0b0f19" alt="Status: 0.1.7.1" />
+  <img src="https://img.shields.io/badge/Status-0.1.7.15-EC4899?style=for-the-badge&labelColor=0b0f19" alt="Status: 0.1.7.15" />
 </p>
 
 **Make your movie and TV library smaller, without losing Dolby Vision, HDR10+ or your originals.**
@@ -17,8 +18,8 @@
 A free Windows app that shows which videos waste the most space, converts them with your graphics card or processor, and checks every result. Nothing is replaced until you approve it.
 
 <p align="center">
-  <a href="https://github.com/Amazing-Earth/media-optimizer/releases/download/0.1.7.1/MediaOptimizer-0.1.7.1-setup.exe"><img src="docs/images/readme/download.svg" width="340" alt="Download for Windows" /></a><br />
-  <sub>Version 0.1.7.1 for Windows 11 · you don't need Node or Python · <a href="#install">how to install</a></sub>
+  <a href="https://github.com/Amazing-Earth/media-optimizer/releases"><img src="docs/images/readme/download.svg" width="340" alt="Download for Windows" /></a><br />
+  <sub>Windows 11 · check the version on the releases page · <a href="#install">how to install</a></sub>
 </p>
 
 ![The queue: one movie converting, with the time of each step and live graphs of the computer](docs/images/readme/queue.png)
@@ -37,13 +38,14 @@ Both on an RTX 4090, with the sound and subtitles kept. How much you save depend
 1. **Scan.** Choose your folders. The app reads each video and lists what converting would save.
 2. **Convert.** Tick the videos, choose the quality and the format. They are converted one after another.
 3. **Check.** The app compares each new file with the original: length, picture size, HDR, sound and subtitles. It also plays the whole file through once to find damage.
-4. **Approve.** Play both files, then approve or reject. Rejecting deletes the new file and leaves your original alone.
+4. **Approve.** Play both files, then approve or reject. Rejecting deletes the new file only if it still matches the verified copy. Older jobs without a saved content check can be dismissed with both files kept.
 
 ## Your originals are safe
 
 - **You decide.** By default nothing is replaced until you approve it.
 - **Approving deletes the original.** That frees the space at once. If you would rather have a way back, switch on the recovery folder in Settings: approved originals then stay there until you delete them.
-- **Power cuts are covered.** Every replacement is written down step by step, so the app can finish or undo it after a crash.
+- **Content checks.** The app compares the staged and installed files with a SHA-256 digest saved at verification.
+- **Interrupted replacements.** If a drive is unavailable or the result is uncertain, the app keeps its recovery record. Check History and Events before retrying.
 - **It stays on your PC.** The app runs on your computer, only listens there, and uploads no videos.
 
 > [!WARNING]
@@ -63,10 +65,15 @@ With a graphics card this needs H.265, an MKV file and the original picture size
 |---|---|
 | **Formats** | H.265, H.264 and AV1, with eight ready-made quality profiles or your own settings |
 | **Speed** | NVIDIA graphics cards for converting and reading, or the processor for the smallest files |
-| **Batch Convert** | Groups similar videos, and skips what is already converted or would save too little |
+| **Movies** | Filter by minimum estimated savings and sort by percent or space saved. Clear the minimum to include unknown estimates |
+| **Batch Convert** | Groups similar videos and skips earlier conversions and files with no expected savings |
 | **Subtitles** | Choose which tracks stay, find text subtitles, and fix ones that don't match the speech. Never burned in |
 | **Progress** | Time taken and time left for each step, with live graphs of your computer |
 | **Libraries** | Folders on this PC, on other drives or on a server, checked for new files if you like |
+
+The Movies minimum starts at 20% and is saved in this browser. “Last run” uses a previous result for the same source and library profile. Other savings are estimates. Changing the conversion settings can change the outcome. The filter only affects this list. Manual approval keeps both files after successful verification, even when the saving is just 1%. Compare them in Review before deciding. A successful technical check cannot guarantee that the picture looks the same.
+
+Media Optimizer checks GitHub once every 24 hours while running, even with the browser closed. When a newer version is available, a banner links to its GitHub release page. Choose **Download on GitHub** and select the Windows setup file under **Assets**. Open **Upgrade** to check now or turn off daily checks. **About** opens links to the author and this repository. On smaller screens, open System Status and look under Application. The app never runs an installer for you.
 
 ## Screenshots
 
@@ -85,11 +92,11 @@ With a graphics card this needs H.265, an MKV file and the original picture size
 
 ## Install
 
-1. [Download the setup](https://github.com/Amazing-Earth/media-optimizer/releases/download/0.1.7.1/MediaOptimizer-0.1.7.1-setup.exe) and run it. It also gets HandBrake, FFmpeg and MKVToolNix for you if they are missing, so stay online. You don't need Node or Python.
+1. Download `MediaOptimizer-0.1.7.15-setup.exe` from the [Windows release page](https://github.com/Amazing-Earth/media-optimizer/releases/tag/0.1.7.15). See the [change log](CHANGELOG.md) for safety changes and upgrade advice. Run the setup. It also gets HandBrake, FFmpeg and MKVToolNix for you if they are missing, so stay online. You don't need Node or Python.
 2. Windows may warn about an unknown publisher, because the setup is not signed yet. Choose **More info**, then **Run anyway**.
 3. Open **Media Optimizer** from the Start menu and choose your folders.
 
-The green **Code** button above gives you the source code, not the app. Other versions are under [Releases](../../releases).
+The green **Code** button above gives you the source code, not the app. Other versions are under [Releases](https://github.com/Amazing-Earth/media-optimizer/releases).
 
 You need Windows 11. An NVIDIA graphics card is optional but much faster. More help, also for folders on a server: [docs/INSTALL.md](docs/INSTALL.md).
 
@@ -137,4 +144,6 @@ Please test with generated clips, not your own movies: `python scripts\make_test
 
 The hard work is done by [HandBrake](https://handbrake.fr), [FFmpeg](https://ffmpeg.org), [MKVToolNix](https://mkvtoolnix.download), [dovi_tool](https://github.com/quietvoid/dovi_tool), [hdr10plus_tool](https://github.com/quietvoid/hdr10plus_tool) and [ffsubsync](https://github.com/smacke/ffsubsync). Thank you to the people who make them. Their licences are in [docs/THIRD_PARTY_NOTICES.md](docs/THIRD_PARTY_NOTICES.md).
 
-Media Optimizer is free software under the [GNU GPL v3.0](LICENSE).
+Media Optimizer is made by [Amazing-Earth](https://github.com/Amazing-Earth). Copyright (C) 2026 Amazing-Earth.
+
+It is free software under the [GNU GPL v3.0](LICENSE): you may use, change and share it, and copies and changed versions must keep this notice and stay under the same licence.

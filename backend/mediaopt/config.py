@@ -18,6 +18,37 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 APP_NAME = "MediaOptimizer"  # working name, see docs/DECISIONS.md
+MARKER = "mediaopt-installed.json"
+
+
+def app_root() -> Path | None:
+    """Install root for a packaged app (embedded Python or legacy frozen build), or None from source."""
+    if getattr(sys, "frozen", False):
+        meipass = getattr(sys, "_MEIPASS", None)
+        return Path(meipass) if meipass else None
+    parent = Path(sys.executable).resolve().parent.parent
+    return parent if (parent / MARKER).is_file() else None
+
+
+def is_packaged() -> bool:
+    return bool(getattr(sys, "frozen", False)) or app_root() is not None
+
+
+def runtime_executable(gui: bool = False) -> Path:
+    """Executable for launching the app: pythonw.exe/python.exe, or legacy MediaOptimizer*.exe when frozen."""
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).with_name("MediaOptimizerTray.exe" if gui else "MediaOptimizer.exe")
+    if sys.platform == "win32":
+        cand = Path(sys.executable).with_name("pythonw.exe" if gui else "python.exe")
+        if cand.is_file():
+            return cand
+    return Path(sys.executable)
+
+
+def cli_command(*args: str, gui: bool = False) -> list[str]:
+    """Command line to invoke ``mediaopt`` under the current runtime."""
+    exe = str(runtime_executable(gui=gui))
+    return [exe, *args] if getattr(sys, "frozen", False) else [exe, "-m", "mediaopt", *args]
 
 
 def default_data_dir() -> Path:
@@ -25,7 +56,7 @@ def default_data_dir() -> Path:
     if env:
         return Path(env).expanduser()
     if sys.platform == "win32":
-        installed = getattr(sys, "frozen", False) or os.environ.get("MEDIAOPT_SERVICE") == "1"
+        installed = is_packaged() or os.environ.get("MEDIAOPT_SERVICE") == "1"
         if installed and os.environ.get("PROGRAMDATA"):
             return Path(os.environ["PROGRAMDATA"]) / APP_NAME
         base = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
@@ -53,8 +84,8 @@ class Settings:
         """The built web pages: inside the packaged program, or in the source tree."""
         if os.environ.get("MEDIAOPT_WEB_DIR"):
             return Path(os.environ["MEDIAOPT_WEB_DIR"])
-        if getattr(sys, "frozen", False):
-            return Path(sys._MEIPASS) / "web"
+        if (root := app_root()) is not None:
+            return root / "web"
         return Path(__file__).resolve().parents[2] / "frontend" / "dist"
 
     @property

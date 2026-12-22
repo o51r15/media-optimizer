@@ -13,7 +13,7 @@ export default function FolderPicker({ onPick, picked = [], verb = 'Add', single
   onPick: (folders: PickedFolder[]) => void; picked?: string[]; verb?: string; single?: boolean
 }) {
   const [at, setAt] = useState<Listing | null>(null)
-  const [busy, setBusy] = useState(false)
+  const [busy, setBusy] = useState(true)
   const [err, setErr] = useState<string | null>(null)
   const load = async (path: string | null) => {
     setBusy(true)
@@ -21,7 +21,14 @@ export default function FolderPicker({ onPick, picked = [], verb = 'Add', single
     catch (e) { setErr(String((e as Error).message)); return null } finally { setBusy(false) }
   }
   const open = async (path: string | null) => { const r = await load(path); if (r) setAt(r) }
-  useEffect(() => { open(null) }, [])  // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => {
+    let current = true
+    api.post<Listing>('/api/folders', { path: null })
+      .then(r => { if (current) setAt(r) })
+      .catch(e => { if (current) setErr(String(e.message)) })
+      .finally(() => { if (current) setBusy(false) })
+    return () => { current = false }
+  }, [])
   const pick = async (f: PickedFolder) => {
     const inside = await load(f.path)  // also proves that the app may open it
     if (inside) onPick(inside.parts.length && !single ? inside.parts : [{ path: inside.path!, name: f.name, kind: f.kind }])

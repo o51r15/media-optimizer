@@ -3,8 +3,9 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { api, bytes, formatAudioSummary, formatCodec, formatResolution, type Library, mediaName, type Profile } from '../api'
 import { useQueueVideos } from '../components/QueueVideos'
-import { MEANING } from '../components/Status'
-import { Button, Empty, ErrorNote, Page, useKeepOriginals, usePoll } from '../components/ui'
+import { Button, Empty, ErrorNote, Page } from '../components/ui'
+import { MEANING } from '../components/statusLabels'
+import { useKeepOriginals, usePoll } from '../components/hooks'
 
 type Item = { id: number; title: string | null; year: number | null; series: string | null; season: number | null; episode: number | null
   path: string; size_bytes: number; est_size_bytes: number; video_codec: string | null; resolution: string | null; hdr: string | null; audio_codecs: string | null; library: string }

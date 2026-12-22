@@ -211,10 +211,12 @@ def test_unreachable_folder_takes_no_baseline(tmp_path, app_env):
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows file locks")
-def test_file_open_in_another_program_waits(env):
+def test_concurrent_readers_allowed_but_writers_wait(env):
     f = _drop(env)
     env.watcher.add(env.lib, str(f))
     with open(f, "rb"):
+        assert is_free(str(f))
+    with open(f, "r+b"):
         assert not is_free(str(f))
         env.look()
         env.look(500)

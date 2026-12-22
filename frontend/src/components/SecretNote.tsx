@@ -1,6 +1,6 @@
 import { Lock } from 'lucide-react'
 import { api, type SystemStatus } from '../api'
-import { usePoll } from './ui'
+import { usePoll } from './hooks'
 
 /** Says where a password or key is kept. Shown only when the app knows that the place is secure. */
 export default function SecretNote({ className = '' }: { className?: string }) {

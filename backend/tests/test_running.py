@@ -72,6 +72,104 @@ def test_started_again_but_not_for_ever(runner):
 
 
 @windows
+@pytest.mark.parametrize("requested", [True, False])
+def test_delayed_start_opens_once_if_requested(monkeypatch, requested):
+    from unittest.mock import Mock
+
+    from mediaopt import tray
+
+    icon = tray.Tray.__new__(tray.Tray)
+    icon.window, icon.busy, icon._stop = 1, False, Mock()
+    icon._stop.wait.side_effect = [False, False, False, True]
+    icon._stop.is_set.return_value = False
+    icon.runner = Mock()
+    icon.runner.status.side_effect = [None, {"workers_running": True}, {"workers_running": True}]
+    icon._shown, icon.last, icon.startup_failed = False, None, False
+    icon.pending_open = requested
+    icon.startup = Mock() if requested else None
+    icon.runner.progress = ("A movie", 512, 1024)
+    opened = []
+    monkeypatch.setattr(tray.os, "startfile", opened.append)
+    monkeypatch.setattr(tray.win32gui, "PostMessage", lambda *_: icon._refresh())
+    if requested:
+        icon._request_open()
+        icon._request_open()
+        assert not opened
+        assert icon.startup.show.call_count == 2
+    icon.watch()
+    assert len(opened) == int(requested)
+    assert not icon.pending_open
+
+
+@windows
+def test_repeated_launch_forwards_to_tray(monkeypatch, tmp_path):
+    from mediaopt import tray
+
+    monkeypatch.setenv("MEDIAOPT_DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(tray, "_already_running", lambda *_: None)
+    monkeypatch.setattr(tray.win32gui, "FindWindow", lambda *_: 42)
+    monkeypatch.setattr(tray.os, "startfile", lambda *_: pytest.fail("opened before ready"))
+    messages = []
+    monkeypatch.setattr(tray.win32gui, "PostMessage", lambda *args: messages.append(args))
+    tray.main([])
+    tray.main(["--quiet"])
+    assert messages == [(42, tray._OPEN_REQUEST, 0, 0)]
+
+
+@windows
+def test_recovery_quit_requires_confirmation(monkeypatch):
+    from unittest.mock import Mock
+
+    from mediaopt import tray
+
+    icon = tray.Tray.__new__(tray.Tray)
+    icon.last, icon.startup_failed, icon.runner = None, False, Mock()
+    icon.runner.progress = ("Test movie", 0, 10)
+    monkeypatch.setattr(tray, "_ask", lambda *_: False)
+    monkeypatch.setattr(tray.win32gui, "PostMessage", lambda *_: pytest.fail("closed during recovery"))
+    icon._ask_quit()
+
+
+@windows
+def test_startup_window_tracks_bytes_and_hides_without_exit():
+    from mediaopt.startup_window import StartupWindow, gui, wc
+
+    popup = StartupWindow(f"MediaOptTest{os.getpid()}", gui.LoadIcon(0, wc.IDI_APPLICATION))
+    try:
+        popup.update(("Film & TV", 2**30, 4 * 2**30))
+        assert "interrupted" in gui.GetWindowText(popup.heading)
+        assert gui.GetWindowText(popup.detail) == "Film & TV"
+        assert "25%" in gui.GetWindowText(popup.count)
+        assert gui.SendMessage(popup.bar, wc.WM_USER + 8, 0, 0) == 25
+        gui.SendMessage(popup.window, wc.WM_CLOSE, 0, 0)
+        assert gui.IsWindow(popup.window) and not gui.IsWindowVisible(popup.window)
+    finally:
+        popup.destroy()
+
+
+@windows
+def test_recovery_pipe_from_real_child(runner, tmp_path, monkeypatch):
+    from test_replacement_safety import _pending
+
+    from mediaopt import jobs
+    from mediaopt.db import Database
+
+    monkeypatch.setenv("MEDIAOPT_NO_WORKERS", "0")
+    settings = config.Settings()
+    settings.ensure_dirs()
+    db = Database(settings.db_path)
+    db.execute("INSERT OR REPLACE INTO settings(key,value) VALUES ('daily_update_checks','false')")
+    jid, original, output = _pending(tmp_path, db)
+    db.execute("UPDATE media_files SET title='A test movie'")
+    jobs.set_status(db, jid, "replacing")
+    db.close()
+    runner.start()
+    assert runner.wait_until_ready()
+    assert runner.progress == ("A test movie", output.stat().st_size, output.stat().st_size)
+    assert original.read_bytes() == b"original-Movie"
+
+
+@windows
 def test_summary():
     from mediaopt.tray import summary
     assert summary(None) == "not answering"
@@ -93,13 +191,15 @@ def test_start_with_windows(monkeypatch):
         tray.start_with_windows(True)
         assert tray.starts_with_windows()
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, tray.RUN_KEY) as k:
-            assert winreg.QueryValueEx(k, tray.TITLE)[0] == f'"{sys.executable}" --quiet'
+            assert winreg.QueryValueEx(k, tray.TITLE)[0] == tray._startup_command()
         with winreg.CreateKey(winreg.HKEY_CURRENT_USER, tray.APPROVED_KEY) as k:  # switched off in Task Manager
             winreg.SetValueEx(k, tray.TITLE, 0, winreg.REG_BINARY, bytes([3] + [0] * 11))
+        tray.main(["--refresh-startup"])
         assert not tray.starts_with_windows()
         tray.start_with_windows(True)
         assert tray.starts_with_windows()
         tray.start_with_windows(False)
+        tray.main(["--refresh-startup"])
         assert not tray.starts_with_windows()
     finally:
         for key in (r"\Run", r"\Approved", ""):
@@ -124,10 +224,41 @@ def test_one_data_folder(monkeypatch):
 
 @windows
 def test_the_service_account_is_known_beforehand():
-    from mediaopt.service import NAME, _people, _service_sid
+    from mediaopt.service import NAME, _people_sids, _process_sid, _service_sid
     out = subprocess.run(["sc", "showsid", NAME], capture_output=True, text=True).stdout
     assert _service_sid() in re.findall(r"S-1-5-80-[\d-]+", out)
-    assert any(p.lower().endswith("\\" + os.environ["USERNAME"].lower()) for p in _people())
+    assert _process_sid() in _people_sids()
+
+
+@windows
+@pytest.mark.parametrize("session_user", ["", "RunnerAdmin"])
+def test_installer_needs_no_account_lookup_for_itself(monkeypatch, session_user):
+    from mediaopt import service
+
+    ts = service.win32ts
+    info = {ts.WTSUserName: session_user, ts.WTSDomainName: "BUILD"}
+    monkeypatch.setattr(ts, "WTSQuerySessionInformation", lambda server, session, key: info[key])
+    monkeypatch.setattr(service.win32api, "GetUserNameEx", lambda fmt: r"build\runneradmin")
+    monkeypatch.setattr(service.win32security, "LookupAccountName", lambda *_: pytest.fail("unexpected name lookup"))
+    assert service._people_sids() == {service._process_sid()}
+
+
+@windows
+def test_installer_keeps_separate_interactive_user(monkeypatch):
+    from mediaopt import service
+
+    ts = service.win32ts
+    info = {ts.WTSUserName: "viewer", ts.WTSDomainName: "LAB"}
+    monkeypatch.setattr(ts, "WTSQuerySessionInformation", lambda server, session, key: info[key])
+    monkeypatch.setattr(service.win32api, "GetUserNameEx", lambda fmt: r"LAB\admin")
+    viewer = "S-1-5-21-100-101-102-103"
+
+    def lookup(server, account):
+        assert server is None and account == r"LAB\viewer"
+        return service.win32security.ConvertStringSidToSid(viewer), "LAB", 1
+
+    monkeypatch.setattr(service.win32security, "LookupAccountName", lookup)
+    assert service._people_sids() == {service._process_sid(), viewer}
 
 
 @windows
@@ -170,17 +301,54 @@ def test_the_notice_can_only_be_cleared(app_env):
 
 
 @windows
+def test_data_folder_rights_for_unregistered_service(tmp_path, monkeypatch):
+    from mediaopt import service
+
+    monkeypatch.setenv("MEDIAOPT_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setattr(service, "NAME", "MediaOptimizerUnregisteredTestService")
+    security = service.win32security
+    service._protect_data_folder()
+    child = tmp_path / "data" / "fresh.txt"
+    child.write_text("inherited")
+    for _ in range(2):
+        desc = security.GetFileSecurity(str(child), security.DACL_SECURITY_INFORMATION)
+        acl = desc.GetSecurityDescriptorDacl()
+        assert any(security.ConvertSidToStringSid(acl.GetAce(i)[2]) == service._service_sid()
+                   for i in range(acl.GetAceCount()))
+        service._protect_data_folder()
+    assert child.read_text() == "inherited"
+
+
+@windows
 def test_data_folder_rights(tmp_path, monkeypatch):
     """The person signed in and the service may both write, so that changing between them needs no repair."""
     from mediaopt import service
     monkeypatch.setenv("MEDIAOPT_DATA_DIR", str(tmp_path / "d"))
+    folder = tmp_path / "d"
+    folder.mkdir()
+    child = folder / "x.txt"
+    child.write_text("existing data")
+    tool = os.path.join(service.win32api.GetSystemDirectory(), "icacls.exe")
+    subprocess.run([tool, str(child), "/inheritance:d"], check=True, capture_output=True)
     service._protect_data_folder()
-    (tmp_path / "d" / "x.txt").write_text("still mine")
-    rights = subprocess.run(["icacls", str(tmp_path / "d" / "x.txt")], capture_output=True, text=True).stdout
-    user = os.environ["USERNAME"].lower()
-    assert re.search(re.escape(user) + r":.*\(M\)", rights.lower().replace("(m)", "(M)"))
-    assert "MediaOptimizer:" in rights or service._service_sid() in rights
-    assert re.search(r"(S-1-5-32-545|Users):.*\(RX\)", rights)
+    assert child.read_text() == "existing data"
+    child.write_text("still mine")
+    # Check the actual ACL even when Windows cannot display the account name.
+    import ntsecuritycon as rights
+    import win32security as security
+
+    descriptor = security.GetFileSecurity(str(child), security.DACL_SECURITY_INFORMATION)
+    acl = descriptor.GetSecurityDescriptorDacl()
+    grants = {}
+    for index in range(acl.GetAceCount()):
+        (kind, _), mask, sid = acl.GetAce(index)
+        if kind == security.ACCESS_ALLOWED_ACE_TYPE:
+            key = security.ConvertSidToStringSid(sid)
+            grants[key] = grants.get(key, 0) | mask
+    modify = rights.FILE_GENERIC_READ | rights.FILE_GENERIC_WRITE | rights.FILE_GENERIC_EXECUTE | rights.DELETE
+    for writer in {service._process_sid(), service._service_sid()}:
+        assert grants[writer] & modify == modify
+    assert "S-1-5-32-545" not in grants
 
 
 @windows
@@ -192,6 +360,25 @@ def test_mode_steps(monkeypatch, mode, steps):
     monkeypatch.setattr(service, "_protect_data_folder", lambda: seen.append("protect"))
     service.change_mode(mode)
     assert seen == steps
+
+
+@windows
+def test_empty_drive_list_preserves_service_mapping(tmp_path, monkeypatch):
+    from mediaopt import service
+    from mediaopt.db import Database
+    monkeypatch.setenv("MEDIAOPT_DATA_DIR", str(tmp_path))
+    db = Database(config.Settings().db_path)
+    db.close()
+    before = {"T": r"\\example\share"}
+    folders.save_drives(tmp_path, before)
+    pending = tmp_path / "service-drives"
+    pending.mkdir()
+    folders.save_drives(pending, {})
+    calls = []
+    monkeypatch.setattr(service, "command", calls.append)
+    service.change_mode("service")
+    assert calls == ["install", "start"]
+    assert folders.mapped_drives(tmp_path) == before
 
 
 @windows
@@ -218,6 +405,7 @@ def test_changing_from_the_icon(monkeypatch, tmp_path, service_now, allowed):
             return {"service": service_now != allowed, "workers_running": True}
     t = tray.Tray.__new__(tray.Tray)
     t.settings, t.runner, t.window, t._shown, t.busy = config.Settings(data_dir=tmp_path), FakeRunner(), 0, False, False
+    t.startup, t.pending_open = None, False
     t.last = {"service": service_now}
     monkeypatch.setattr(tray, "_ask", lambda *a: True)
     monkeypatch.setattr(tray, "_tell", lambda text, *a: seen.append(text))
@@ -225,9 +413,13 @@ def test_changing_from_the_icon(monkeypatch, tmp_path, service_now, allowed):
     monkeypatch.setattr(tray, "write_network_paths", lambda s: seen.append("paths"))
     monkeypatch.setattr(tray, "_as_administrator", lambda a: seen.append(a) or allowed)
     monkeypatch.setattr(tray, "start_with_windows", lambda on: seen.append(f"startup {on}"))
+    if not service_now:
+        pending = tmp_path / "service-drives"
+        pending.mkdir(exist_ok=True)
+        (pending / "other.txt").write_text("prevents cleanup")
     t._change_mode()
-    expected = {(False, True): ["stop", "paths", "mode service", "startup False"],
-                (False, False): ["stop", "paths", "mode service", "start", "Nothing was changed."],
+    expected = {(False, True): ["stop", "mode service", "startup False"],
+                (False, False): ["stop", "mode service", "start", "Nothing was changed."],
                 (True, True): ["stop", "mode signin", "startup True", "start"],
                 (True, False): ["stop", "mode signin", "Nothing was changed."]}
     assert seen == expected[service_now, allowed]

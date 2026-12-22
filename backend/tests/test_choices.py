@@ -160,8 +160,9 @@ def test_reject_removes_only_the_converted_file(app_env, library):
 
 @needs_engines
 def test_changed_result_is_not_put_in_place(app_env, library):
-    _, client, _, m, job, out = _waiting(app_env, library)
+    app, client, _, m, job, out = _waiting(app_env, library)
     before = Path(m["path"]).read_bytes()
+    app.state.pool._take_review(job["id"]).close()  # simulate losing the Windows write guard
     with open(out, "ab") as f:
         f.write(b"x")
     r = client.post(f"/api/jobs/{job['id']}/approve")
@@ -221,7 +222,8 @@ def test_open_takes_jobs_not_paths(app_env, tmp_path, monkeypatch):
     url = "/api/jobs/1/open"
     assert client.post(url, json={"file": "original", "how": "folder"}).status_code == 200
     assert client.post(url, json={"file": "original", "how": "player"}).status_code == 200
-    assert ran == [f'explorer.exe /select,"{film}"', f'explorer.exe "{film}"']
+    explorer = os.path.join(os.environ.get("SystemRoot", "C:/Windows"), "explorer.exe")
+    assert ran == [f'"{explorer}" /select,"{film}"', f'"{explorer}" "{film}"']
     assert client.post(url, json={"file": "converted", "how": "folder"}).status_code == 404
     assert client.post("/api/jobs/9/open", json={"file": "original", "how": "folder"}).status_code == 404
     assert client.post(url, json={"file": "C:/Windows/notepad.exe", "how": "player"}).status_code == 422
@@ -230,6 +232,27 @@ def test_open_takes_jobs_not_paths(app_env, tmp_path, monkeypatch):
     monkeypatch.setattr(opener, "available", lambda s: False)
     assert client.post(url, json={"file": "original", "how": "folder"}).status_code == 409
     assert len(ran) == 2
+
+
+def test_opener_picks_explorer_or_player_window():
+    existing = [
+        (10, "Chrome_WidgetWin_1", "Media Optimizer - Google Chrome", True),
+        (20, "CabinetWClass", "Downloads - File Explorer", True),
+        (30, "CabinetWClass", "Twelve Monkeys (1995) - File Explorer", False),
+    ]
+    before = {10, 20}
+    # Prefers a brand-new visible Explorer window.
+    assert opener._find_target_window(
+        [*existing, (40, "CabinetWClass", "Movies - File Explorer", True)], before, "Twelve Monkeys (1995)", False
+    ) == 40
+    # Falls back to an existing/minimized Explorer window matching the folder name.
+    assert opener._find_target_window(existing, before, "Twelve Monkeys (1995)", False) == 30
+    # For Play, picks the new visible non-shell window and ignores Chrome/Explorer.
+    assert opener._find_target_window(
+        [*existing, (50, "Shell_TrayWnd", "Taskbar", True), (60, "vlc", "Movie.mkv - VLC", True)],
+        before, "Twelve Monkeys (1995)", True
+    ) == 60
+    assert opener._find_target_window(existing, before, "Twelve Monkeys (1995)", True) is None
 
 
 # ---- why a video is left out -------------------------------------------------
@@ -247,12 +270,13 @@ def test_every_reason_has_a_kind():
     assert kind(profile="original") == "no_convert"
     assert kind({"converted_at": "2026-12-15"}) == kind({"optimized_profile": "balanced"}) == "converted"
     assert kind(min_size_bytes=2**40) == "small_file"
-    assert kind({"size_bytes": 3 * 2**30}) == "small_gain"
+    assert kind({"size_bytes": 3 * 2**30}) == ""
+    assert kind({"size_bytes": 3 * 2**30, "bitrate": 40_000_000}) == "small_gain"
 
 
 def test_every_kind_is_explained_on_the_pages():
     root = Path(__file__).parents[2]
-    page = (root / "frontend/src/components/Status.tsx").read_text(encoding="utf-8")
+    page = (root / "frontend/src/components/statusLabels.ts").read_text(encoding="utf-8")
     code = (root / "backend/mediaopt/rules.py").read_text(encoding="utf-8")
     kinds = set(re.findall(r'kind="(\w+)"|est, "(\w+)"', code))
     names = {a or b for a, b in kinds}

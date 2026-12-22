@@ -18,7 +18,7 @@ from collections import OrderedDict
 from dataclasses import asdict
 from pathlib import Path
 
-from . import paths, replace, subbulk, subfetch
+from . import paths, replace, secrets, subbulk, subfetch
 from .db import Database
 from .engines import find_executable, subsync
 from .engines.verify import _lang
@@ -106,7 +106,7 @@ def discover(db: Database, media_id: int, video: str, names: list[str]) -> None:
     known = db.query("SELECT * FROM subtitles WHERE media_id=?", (media_id,))
     keep: set[int] = set()
 
-    sidecars = {r["path"]: r for r in known if r["kind"] == "sidecar"}
+    sidecars = {os.path.normcase(r["path"]): r for r in known if r["kind"] == "sidecar" and r["path"]}
     folder = os.path.dirname(video)
     for name, language, forced in match_sidecars(video, names):
         path = os.path.join(folder, name)
@@ -116,14 +116,23 @@ def discover(db: Database, media_id: int, video: str, names: list[str]) -> None:
             st = os.stat(path)
         except OSError:
             continue
-        row = sidecars.get(path)
+        row = sidecars.get(os.path.normcase(path))
         if row is None:
-            db.execute("INSERT INTO subtitles(media_id, kind, path, language, forced, codec, is_text, size_bytes, "
+            db.execute("INSERT OR IGNORE INTO subtitles(media_id,kind,path,language,forced,codec,is_text,size_bytes, "
                        "mtime_ns) VALUES (?,'sidecar',?,?,?,?,1,?,?)",
                        (media_id, path, language, int(forced), SIDECAR_CODECS[Path(name).suffix.lower()],
                         st.st_size, st.st_mtime_ns))
             continue
         keep.add(row["id"])
+        if _not_saved(row):
+            if row["status"] in ACTIVE:
+                continue
+            # A different program used the name reserved for a proposed subtitle.
+            db.execute("UPDATE subtitles SET path=? WHERE id=?", (f"{path}.{uuid.uuid4().hex}.reserved", row["id"]))
+            db.execute("INSERT INTO subtitles(media_id,kind,path,language,forced,codec,is_text,size_bytes,mtime_ns) "
+                       "VALUES (?,'sidecar',?,?,?,?,1,?,?)", (media_id, path, language, int(forced),
+                       SIDECAR_CODECS[Path(name).suffix.lower()], st.st_size, st.st_mtime_ns))
+            continue
         if row["status"] not in ACTIVE and (row["size_bytes"], row["mtime_ns"]) != (st.st_size, st.st_mtime_ns):
             _reset(db, row, "size_bytes=?, mtime_ns=?", (st.st_size, st.st_mtime_ns))
 
@@ -185,6 +194,7 @@ class SubtitleWorker:
         self.work_dir = Path(data_dir) / "work" / "subtitles"
         self.work_dir.mkdir(parents=True, exist_ok=True)
         self._stop = threading.Event()
+        self._search_lock = threading.Lock()
         self._found: OrderedDict[tuple[int, str], list[Candidate]] = OrderedDict()  # the last searches
         self.bulk = subbulk.Bulk(db, pool)
         self._now: dict | None = None  # how far the video is that is being checked
@@ -194,7 +204,28 @@ class SubtitleWorker:
     # ---- lifecycle -----------------------------------------------------
     def start(self) -> None:
         """Call after the pool has started: it finishes interrupted replacements first."""
-        self.db.execute("UPDATE subtitles SET status='queued' WHERE status IN ('syncing','applying')")
+        self.db.execute("UPDATE subtitles SET status='queued' WHERE status='syncing'")
+        for row in self.db.query("SELECT * FROM subtitles WHERE status='applying'"):
+            work, dest = row["work_path"], row["output_path"]
+            try:
+                if work and dest and os.path.isfile(work) and os.path.isfile(dest) and (
+                        replace.sha256_file(work) == replace.sha256_file(dest)):
+                    fields = {}
+                    if row["kind"] == "sidecar" and Path(dest) == Path(row["path"]):
+                        st = os.stat(dest)
+                        fields.update(size_bytes=st.st_size, mtime_ns=st.st_mtime_ns)
+                    self._set(row["id"], status="synced", work_path=None,
+                              message="Recovered a completed subtitle save", **fields)
+                    try:
+                        if Path(work) != Path(dest):
+                            _discard(work)
+                    except OSError as e:
+                        self.db.event("warning", "subtitles", f"Check leftover work file {work}: {e}")
+                    continue
+            except OSError:
+                pass  # A share can disappear after the existence checks.
+            self._set(row["id"], status="needs_review",
+                      message="Interrupted subtitle save. Inspect the files before trying again.")
         self._thread = threading.Thread(target=self._loop, daemon=True, name="worker-subtitles")
         self._thread.start()
 
@@ -227,6 +258,8 @@ class SubtitleWorker:
             if not language:
                 self._request_missing(mid)
             for r in self.db.query("SELECT * FROM subtitles WHERE media_id=? AND is_text=1", (mid,)):
+                if subbulk.is_bulk(r):
+                    continue
                 if _not_saved(r):
                     if language:
                         continue
@@ -238,6 +271,18 @@ class SubtitleWorker:
                 _reset(self.db, r, "cue_count=NULL", (), "queued")
                 queued += 1
         return {"queued": queued, "skipped": skipped}
+
+    def retry(self, sub_id: int) -> None:
+        with self.db.tx():
+            row = self.db.one("SELECT * FROM subtitles WHERE id=?", (sub_id,))
+            if not row or row["status"] not in ("needs_review", "failed"):
+                raise LookupError("subtitle is not available for retry")
+            if row["work_path"] or (_not_saved(row) and row["origin"] == OwnFile.id):
+                raise LookupError("inspect the previous file before adding it again")
+            if subbulk.is_bulk(row):
+                # A retry belongs to this row alone, not to the old bulk search.
+                self._set(sub_id, request=json.dumps([{"retry_source": json.loads(row["request"])["source"]}]))
+            _reset(self.db, row, "cue_count=NULL", (), "queued")
 
     def find_all(self, media_ids: list[int], language: str, source: str | None, embed: bool) -> int:
         """Look for a subtitle for each video, one after the other, and save those that match the speech."""
@@ -317,7 +362,8 @@ class SubtitleWorker:
         # Search before reading the whole video: there may be nothing to compare.
         if bulk:
             self._now = {"media_id": media["id"], "part": None, "eta_s": None, "step": "searching"}
-        rows = [r for r in rows if r["id"] not in bulk or self._search_for(media, lib, r)]
+        rows = [r for r in rows if (r["id"] not in bulk and not subbulk.is_retry(r))
+                or self._search_for(media, lib, r)]
         if not rows:
             return
         ffmpeg = find_executable("ffmpeg", self.ffmpeg_path)
@@ -342,7 +388,9 @@ class SubtitleWorker:
         with self.pool.media_lock(media["id"]):
             begun = time.monotonic()
             reading(0)
-            subsync.extract(ffmpeg, media["path"], wavs, embedded, self._register, progress=reading)
+            paths.ensure_within(media["path"], lib["root_path"])
+            subsync.extract(ffmpeg, media["path"], wavs, embedded, self._register,
+                            progress=reading, check=self._check_stop)
         vad = self.pool.setting("subtitle_vad", subsync.DEFAULT_VAD)
         budget = subfetch.Budget(self.pool.provider.max_candidates)
         for n, r in enumerate(rows):
@@ -363,6 +411,7 @@ class SubtitleWorker:
         suffix = Path(row["path"]).suffix if row["kind"] == "sidecar" else ".srt"
         source = tmp / f"sub-{row['id']}{suffix.lower()}"
         if row["kind"] == "sidecar":
+            paths.ensure_within(row["path"], lib["root_path"])
             st = os.stat(row["path"])
             shutil.copyfile(row["path"], source)
             self._set(row["id"], size_bytes=st.st_size, mtime_ns=st.st_mtime_ns)
@@ -437,15 +486,17 @@ class SubtitleWorker:
                     found.append(c)
                     if n >= 50:
                         break
-            except (ProviderError, OSError) as e:
+            except (ProviderError, OSError, secrets.SecretStoreError) as e:
                 problems.append({"source": s.name, "message": str(e)})
         found = best_first(found, query, bool(lib["allow_hearing_impaired"]))
-        self._found[media_id, language] = found
-        self._found.move_to_end((media_id, language))
-        while len(self._found) > 20:
-            self._found.popitem(last=False)
+        with self._search_lock:
+            self._found[media_id, language] = found
+            self._found.move_to_end((media_id, language))
+            while len(self._found) > 20:
+                self._found.popitem(last=False)
         names = {s.id: s.name for s in sources}
         fits = matching(found, query)
+
 
         def other(c: Candidate) -> str | None:
             code = other_language(query, c.release)
@@ -466,7 +517,8 @@ class SubtitleWorker:
     def add(self, media_id: int, language: str, number: int | None, embed: bool) -> int:
         """Get a subtitle from the last search: the chosen one first, then the next best ones if it does not fit."""
         media, _ = self._media(media_id)
-        found = self._found.get((media_id, language))
+        with self._search_lock:
+            found = self._found.get((media_id, language))
         if not found or (number is not None and not 0 <= number < len(found)):
             raise LookupError("search again first")
         offers = [] if number is None else [found[number]]
@@ -578,6 +630,7 @@ class SubtitleWorker:
         about = f"from {pick.source.name}: {pick.release}. {fit}" + "".join(f"\n{w}" for w in pick.warnings)
         self._set(row["id"], offset_s=r.offset_s, scale=r.scale, score=r.score, cue_count=r.cues, path=path,
                   origin=pick.source.id, forced=int(c.forced), preview=json.dumps(r.preview),
+                  request=json.dumps([asdict(c)]),
                   engine_version=f"ffsubsync {subsync.version()}")
         if lib["protection_mode"] == "dry_run":
             self._set(row["id"], status="reported",
@@ -613,20 +666,33 @@ class SubtitleWorker:
         return self.db.one("SELECT * FROM subtitles WHERE id=?", (sub_id,))
 
     def reject(self, sub_id: int) -> None:
-        row = self.db.one("SELECT * FROM subtitles WHERE id=?", (sub_id,))
-        if not row or row["status"] not in ("review_required", "needs_review"):
-            raise LookupError("subtitle is not awaiting a decision")
+        with self.db.tx():
+            row = self.db.one("SELECT * FROM subtitles WHERE id=?", (sub_id,))
+            if not row or row["status"] not in ("review_required", "needs_review"):
+                raise LookupError("subtitle is not awaiting a decision")
+            self._set(sub_id, status="rejected", work_path=None, message="left unchanged")
         _discard(row["work_path"])
-        self._set(sub_id, status="rejected", work_path=None, message="left unchanged")
 
     def _apply(self, sub_id: int, media: dict, lib: dict) -> None:
+        with self.pool.media_lock(media["id"]):
+            current, lib = self._media(media["id"])
+            if current["path"] != media["path"]:
+                raise SubtitleError("the video has moved, check the subtitle again")
+            paths.ensure_within(current["path"], lib["root_path"])
+            self._apply_locked(sub_id, current, lib)
+
+    def _apply_locked(self, sub_id: int, media: dict, lib: dict) -> None:
         row = self.db.one("SELECT * FROM subtitles WHERE id=?", (sub_id,))
         work, message = row["work_path"], row["message"]
         if not work or not os.path.exists(work):
             raise SubtitleError("the corrected subtitle is missing; sync it again")
         if _not_saved(row):
             target = os.path.join(os.path.dirname(media["path"]), os.path.basename(row["path"]))
+            if target.endswith(".reserved"):
+                blank = Candidate(0, "", False, False, 0, 0.0, forced=bool(row["forced"]))
+                target = self._free_name(media, row["language"] or "und", blank, row["id"])
             paths.ensure_within(target, lib["root_path"])
+            self._set(sub_id, path=target, output_path=target)
             _place(work, target)
             st = os.stat(target)
             self._set(sub_id, size_bytes=st.st_size, mtime_ns=st.st_mtime_ns)
@@ -636,7 +702,8 @@ class SubtitleWorker:
             paths.ensure_within(row["path"], lib["root_path"])
             # job_id 0: this journal entry does not belong to a video job.
             done = self.pool.replacer.replace(0, row["path"], work, "auto_recovery", row["size_bytes"],
-                                              row["mtime_ns"], lib["recovery_path"], lib["root_path"])
+                                              row["mtime_ns"], lib["recovery_path"], lib["root_path"],
+                                              subtitle_id=sub_id, on_commit=self.pool._record_replacement)
             target = done["final"]
             st = os.stat(target)
             self._set(sub_id, size_bytes=st.st_size, mtime_ns=st.st_mtime_ns)
@@ -644,10 +711,11 @@ class SubtitleWorker:
         else:
             target = self._new_sidecar(row, media)
             paths.ensure_within(target, lib["root_path"])
+            self._set(sub_id, output_path=target)
             _place(work, target)
             message += "; saved as a new file"
-        _discard(work)
         self._set(sub_id, status="synced", output_path=target, work_path=None, message=message)
+        _discard(work)
         self.db.event("info", "subtitles", f"{os.path.basename(target)}: {message}".replace("\n", " "))
 
     @staticmethod
@@ -670,6 +738,12 @@ class SubtitleWorker:
                         (*fields.values(), sub_id))
 
     def _fail(self, sub_id: int, error: Exception) -> None:
+        row = self.db.one("SELECT status FROM subtitles WHERE id=?", (sub_id,))
+        if not row or row["status"] == "synced":
+            return
+        if row["status"] == "applying":
+            self._set(sub_id, status="needs_review", message=f"Check the files before retrying: {error}"[:1000])
+            return
         if self._stop.is_set():  # shutting down: try again next time
             self._set(sub_id, status="queued")
             return
@@ -681,12 +755,12 @@ class SubtitleWorker:
 
 def _place(source: str, target: str) -> None:
     """Write a new file through a verified hidden copy; never overwrites."""
-    staged = replace.Replacer.hidden(target, "staged")
-    replace.verified_copy(source, staged)
-    if os.path.exists(target):
-        os.remove(staged)
-        raise FileExistsError(target)
-    os.replace(staged, target)
+    staged = replace.Replacer.hidden(f"{target}.{uuid.uuid4().hex}", "staged")
+    try:
+        replace.verified_copy(source, staged)
+        replace.publish(staged, target)
+    finally:
+        Path(staged).unlink(missing_ok=True)
 
 
 def list_subtitles(db: Database, statuses: tuple[str, ...] = (), media_id: int | None = None,
@@ -708,7 +782,7 @@ def list_subtitles(db: Database, statuses: tuple[str, ...] = (), media_id: int |
         r["preview"] = json.loads(r["preview"] or "[]")
         r.pop("work_path")
         asked = json.loads(r.pop("request") or "[]")  # a bulk search only notes its source until it has results
-        tried = [c["release"] for c in asked if isinstance(c, dict)] if isinstance(asked, list) else []
+        tried = [c.get("release") for c in asked if isinstance(c, dict)] if isinstance(asked, list) else []
         # The message names the one that was taken; it may not be the first that was tried.
         r["release"] = max((x for x in tried if x and x in (r["message"] or "")), key=len, default=None) \
             if r["output_path"] else None

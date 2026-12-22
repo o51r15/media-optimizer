@@ -2,9 +2,10 @@ import { Captions, ChevronDown, ChevronRight, FolderPlus, ListPlus } from 'lucid
 import { Fragment, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { api, bytes, duration, type Library, syncSubtitles } from '../api'
-import MediaTable, { MOVIE_COLS } from '../components/MediaTable'
+import MediaTable from '../components/MediaTable'
 import { useQueueVideos } from '../components/QueueVideos'
-import { Button, Empty, ErrorNote, Page, usePoll } from '../components/ui'
+import { Button, Empty, ErrorNote, Page } from '../components/ui'
+import { usePoll } from '../components/hooks'
 
 type Series = { series: string; seasons: number; episodes: number; size_bytes: number; est_savings_bytes: number }
 
@@ -18,7 +19,6 @@ const EP_COLS = [
       </div>
     ),
   },
-  ...MOVIE_COLS.filter(c => c.key !== 'title'),
 ]
 
 export default function TvShows() {
@@ -50,10 +50,10 @@ export default function TvShows() {
                   <td className="text-right px-3 text-good">{s.est_savings_bytes > 0 ? bytes(s.est_savings_bytes) : '–'}</td>
                   <td className="px-3 py-1 text-right whitespace-nowrap space-x-1.5" onClick={e => e.stopPropagation()}>
                     <Button onClick={() => syncSeries(s.series)} title="Match subtitle timing to the speech in every episode"><Captions size={14} /> Sync subtitles</Button>
-                    <Button onClick={() => start({ series: s.series })} title="Convert every episode that is worth it"><ListPlus size={14} /> Convert…</Button></td>
+                    <Button onClick={() => start({ series: s.series, only_eligible: false })} title="Convert every episode that is worth it"><ListPlus size={14} /> Convert…</Button></td>
                 </tr>
                 {open === s.series && <tr><td colSpan={6} className="bg-bg p-3">
-                  <MediaTable params={{ kind: 'tv', series: s.series }} cols={EP_COLS as never} /></td></tr>}
+                  <MediaTable params={{ kind: 'tv', series: s.series }} firstColumn={EP_COLS[0]} /></td></tr>}
               </Fragment>))}
             </tbody>
           </table>

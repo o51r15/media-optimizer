@@ -17,11 +17,12 @@ from .db import Database
 
 TAG = "MEDIAOPT_CONVERTED"
 DEFAULT_SUFFIX = " - converted"
-_OLD_SUFFIX = re.compile(r"[ ._-]optimized(-\d+)?$", re.I)  # before 2026-12-15
+_OLD_SUFFIX = re.compile(r"(?:[._]| - )optimized(-\d+)?$", re.I)  # before 2026-12-15
 _VALUE = re.compile(TAG + r"=(\d{4}-\d{2}-\d{2}); ([^|]+)")
 
 
 def tag_value(profile_name: str) -> str:
+    profile_name = profile_name.replace("%", "%25").replace("|", "%7C")
     return f"{time.strftime('%Y-%m-%d')}; {profile_name}"
 
 
@@ -30,7 +31,7 @@ def read_tag(tags: dict | None) -> tuple[str, str] | None:
     for key, value in (tags or {}).items():
         text = f"{TAG}={value}" if key.upper() == TAG else str(value) if key.lower() == "comment" else ""
         if m := _VALUE.search(text):
-            return m.group(1), m.group(2).strip()
+            return m.group(1), m.group(2).strip().replace("%7C", "|").replace("%25", "%")
     return None
 
 

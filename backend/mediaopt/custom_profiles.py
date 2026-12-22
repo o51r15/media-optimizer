@@ -211,7 +211,7 @@ def from_handbrake(preset: dict) -> dict:
         "keep_chapters": bool(preset.get("ChapterMarkers", True)),
         "container": "av_mp4" if "mp4" in str(preset.get("FileFormat")).lower() else "av_mkv",
     }
-    hardware = any(t in encoder for t in ("nvenc", "qsv", "vce", "mf_", "vt_"))
+    hardware = any(t in encoder for t in ("nvenc", "qsv", "vce", "vcn", "mf_", "vt_"))
     if hardware:
         if encoder in profiles.gpu_encoders(codec, depth):
             p["encoder"] = encoder
@@ -224,6 +224,9 @@ def from_handbrake(preset: dict) -> dict:
         p["hw_quality" if hardware else "quality"] = slider
     else:
         notes.append("The preset has no constant quality value this app can use, so a usual value was chosen.")
+    width = preset.get("PictureWidth")
+    if type(width) is int and 320 <= width <= 7680:
+        p["max_width"] = width - width % 2
     height = preset.get("PictureHeight")
     if isinstance(height, int) and 0 < height < 4320:
         p["max_height"] = min((h for h in HEIGHTS if h >= height), default=None)

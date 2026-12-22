@@ -12,9 +12,11 @@ import threading
 import time
 from dataclasses import asdict, dataclass, field
 
-from . import converted, jobs, metadata, naming, paths, profiles, rules, subtitles
+from . import converted, jobs, metadata, naming, pathmap, paths, profiles, rules, subtitles
 from .db import Database
 from .engines import ffprobe
+
+_PATH_LOOKUP = "path=? COLLATE NOCASE" if os.name == "nt" else "path=?"
 
 # Statuses owned by the job pipeline; the scanner must not overwrite them.
 # Rule outcomes use "needs_review"; "review_required" is the job awaiting approval.
@@ -47,6 +49,7 @@ class Scanner:
         self._pause: dict[int, threading.Event] = {}
         self._cancel: dict[int, threading.Event] = {}
         self._lock = threading.Lock()
+        self.processing: set[int] = set()
         self._listing = threading.local()  # last folder listed by each scan thread
 
     # ---- control -------------------------------------------------------
@@ -58,7 +61,7 @@ class Scanner:
             self.states[library_id] = ScanState(library_id)
             self._pause[library_id] = threading.Event()
             self._cancel[library_id] = threading.Event()
-        threading.Thread(target=self.scan, args=(library_id,), daemon=True,
+        threading.Thread(target=self.scan, args=(library_id,), kwargs={"reserved": True}, daemon=True,
                          name=f"scan-{library_id}").start()
         return True
 
@@ -77,12 +80,18 @@ class Scanner:
         return [asdict(s) for s in self.states.values()]
 
     # ---- work ----------------------------------------------------------
-    def scan(self, library_id: int, quiet: bool = False, include_recent: bool = False) -> ScanState:
+    def scan(self, library_id: int, quiet: bool = False, include_recent: bool = False,
+             reserved: bool = False) -> ScanState:
         """``quiet`` leaves uneventful results out of the event log. ``include_recent`` also records
         files that changed a moment ago and may not be complete."""
-        lib = self.db.one("SELECT * FROM libraries WHERE id=?", (library_id,))
-        st = ScanState(library_id)
-        self.states[library_id] = st
+        with self._lock:
+            if not reserved:
+                if library_id in self.states and self.states[library_id].running:
+                    return self.states[library_id]
+                self._pause[library_id] = threading.Event()
+                self._cancel[library_id] = threading.Event()
+            st = self.states[library_id] = ScanState(library_id)
+            lib = self.db.one("SELECT * FROM libraries WHERE id=?", (library_id,))
         self._listing.folder = None
         pause = self._pause.setdefault(library_id, threading.Event())
         cancel = self._cancel.setdefault(library_id, threading.Event())
@@ -125,6 +134,20 @@ class Scanner:
 
     def scan_file(self, lib: dict, path: str) -> dict | None:
         """Analyse one finished file that just arrived. Returns its row, or None if the library excludes it."""
+        path = pathmap.under_root(path, lib["root_path"])
+        if not path:
+            return None
+        with self._lock:
+            if lib["id"] in self.processing or not self.db.one("SELECT id FROM libraries WHERE id=?", (lib["id"],)):
+                return None
+            self.processing.add(lib["id"])
+        try:
+            return self._arrival(lib, path)
+        finally:
+            with self._lock:
+                self.processing.discard(lib["id"])
+
+    def _arrival(self, lib, path):
         rel = os.path.relpath(path, lib["root_path"])
         folders = [p.lower() for p in os.path.dirname(rel).replace("\\", "/").split("/") if p]
         if not paths.is_within(path, lib["root_path"]) \
@@ -135,10 +158,11 @@ class Scanner:
             return None
         self._listing.folder = None
         # Analyse again if it was last read while still being copied.
-        self.db.execute("UPDATE media_files SET mtime_ns=-1 WHERE path=? AND probe_error IS NOT NULL", (path,))
+        self.db.execute("UPDATE media_files SET mtime_ns=-1 WHERE " + _PATH_LOOKUP +
+                        " AND probe_error IS NOT NULL", (path,))
         profile = profiles.get(lib["profile"], self.db)
         self._process(lib, profile, path, ScanState(lib["id"]), arrived=True, settled=True)
-        return self.db.one("SELECT * FROM media_files WHERE path=?", (path,))
+        return self.db.one("SELECT * FROM media_files WHERE " + _PATH_LOOKUP, (path,))
 
     def _walk(self, root: str, ignore: list[str], own_folders: list[str]):
         root_real = paths.resolve(root)
@@ -172,7 +196,7 @@ class Scanner:
             st.skipped_unstable += 1  # still being written/imported; next scan picks it up
             return
         rel = os.path.relpath(path, lib["root_path"])
-        existing = self.db.one("SELECT * FROM media_files WHERE path=?", (path,))
+        existing = self.db.one("SELECT * FROM media_files WHERE " + _PATH_LOOKUP, (path,))
         inode = f"{stat.st_dev}:{stat.st_ino}"
         if existing and existing["size_bytes"] == stat.st_size and existing["mtime_ns"] == stat.st_mtime_ns \
                 and (existing["probe_json"] or existing["probe_error"]):
@@ -218,6 +242,15 @@ class Scanner:
             st.errors += 1
 
         cols = list(row)
+        with self.db.tx():
+            if not existing:
+                existing = self.db.one("SELECT id FROM media_files WHERE " + _PATH_LOOKUP, (path,))
+            media_id = self._save(existing, cols, row)
+        self._note_copy(media_id, path)
+        self._apply_rules(media_id, lib, profile)
+        subtitles.discover(self.db, media_id, path, self._names_beside(path))
+
+    def _save(self, existing, cols, row):
         if existing:
             sets = ", ".join(f"{c}=?" for c in cols)
             self.db.execute(
@@ -233,9 +266,7 @@ class Scanner:
                 [row[c] for c in cols],
             )
             media_id = cur.lastrowid
-        self._note_copy(media_id, path)
-        self._apply_rules(media_id, lib, profile)
-        subtitles.discover(self.db, media_id, path, self._names_beside(path))
+        return media_id
 
     def _names_beside(self, path: str) -> list[str]:
         folder = os.path.dirname(path)
@@ -280,7 +311,7 @@ def _own_folders(lib: dict) -> list[str]:
 
 def rescan_one(db: Database, path: str, ffprobe_path: str | None = None) -> None:
     """Re-analyse a single file after replacement (forces a probe)."""
-    m = db.one("SELECT * FROM media_files WHERE path=?", (path,))
+    m = db.one("SELECT * FROM media_files WHERE " + _PATH_LOOKUP, (path,))
     if not m:
         return
     lib = db.one("SELECT * FROM libraries WHERE id=?", (m["library_id"],))

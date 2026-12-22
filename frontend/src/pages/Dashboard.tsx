@@ -4,8 +4,9 @@ import EngineSetup from '../components/EngineSetup'
 import JobSteps from '../components/JobSteps'
 import LiveStats from '../components/LiveStats'
 import MovedNotice from '../components/MovedNotice'
-import { Bar, Button, Card, Empty, ErrorNote, Page, Stat, usePoll } from '../components/ui'
-import { openSetup } from '../components/Welcome'
+import { Bar, Button, Card, Empty, ErrorNote, Page, Stat } from '../components/ui'
+import { usePoll } from '../components/hooks'
+import { openSetup } from '../components/setupEvent'
 
 export default function Dashboard() {
   const { data: s, error } = usePoll(() => api.get<Stats>('/api/stats'), 5000)
@@ -31,8 +32,8 @@ export default function Dashboard() {
               <Link className="block mt-1 text-accent hover:underline" to="/batch">Open Batch Convert →</Link>
             )}
           </>} />
-        <Stat label="Actually recovered" value={bytes(s?.actual_recovered_bytes)} tone="good"
-          hint={`${plural(s?.completed_jobs ?? 0, 'file')} replaced · ${s?.failed_jobs ?? 0} failed`} />
+        <Stat label="Space freed by replacements" value={bytes(s?.actual_recovered_bytes)} tone="good"
+          hint={`${bytes(s?.compression_savings_bytes)} smaller across ${plural(s?.completed_jobs ?? 0, 'replacement')} · ${s?.failed_jobs ?? 0} failed`} />
       </div>
       <LiveStats className="mb-4" />
       <div className="grid grid-cols-1 xl:grid-cols-3 gap-4">
@@ -46,7 +47,7 @@ export default function Dashboard() {
             active.map(j => (
               <div key={j.id} className="mb-3">
                 <div className="flex justify-between text-sm mb-1">
-                  <span className="truncate">{j.series ? `${j.series} S${j.season}E${j.episode}` : j.title}</span>
+                  <span className="truncate">{j.series && j.season != null && j.episode != null ? `${j.series} S${j.season}E${j.episode}` : j.title}</span>
                 </div>
                 <JobSteps job={j} />
               </div>
@@ -62,7 +63,7 @@ export default function Dashboard() {
             <ol className="text-sm space-y-1.5">
               {s.largest.map(m => (
                 <li key={m.id} className="flex justify-between gap-2">
-                  <span className="truncate">{m.series ? `${m.series} S${m.season}E${m.episode}` : m.title}</span>
+                  <span className="truncate">{m.series && m.season != null && m.episode != null ? `${m.series} S${m.season}E${m.episode}` : m.title}</span>
                   <span className="text-muted shrink-0">{bytes(m.size_bytes)}</span>
                 </li>))}
             </ol>)}

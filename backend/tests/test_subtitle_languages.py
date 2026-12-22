@@ -84,7 +84,7 @@ def test_settings_take_over_the_old_language(app_env, tmp_path):
     assert client.get("/api/settings").json()["subtitle_languages"] == ["eng", "deu"]
     lib = client.post("/api/libraries", json={"name": "a", "kind": "movies", "root_path": str(tmp_path),
                                              "subtitle_tracks": "languages"}).json()
-    assert lib["subtitle_tracks"] == "languages" and json.loads(lib["subtitle_languages"]) == ["eng", "deu"]
+    assert lib["subtitle_tracks"] == "languages" and lib["subtitle_languages"] == ["eng", "deu"]
 
 
 def test_progress_lines_and_time_limit():
@@ -167,7 +167,7 @@ def test_check_can_be_skipped(many, monkeypatch):
     url = f"/api/jobs/{jid}/skip-subtitle-check"
     assert client.post(url).status_code == 409  # it only waits
 
-    def endless(ffmpeg, video, wavs, subs, register, progress):
+    def endless(ffmpeg, video, wavs, subs, register, progress, check):
         progress(1)
         subsync._run([sys.executable, "-c", "import time;time.sleep(60)"], 60, register)
     monkeypatch.setattr(subsync, "extract", endless)

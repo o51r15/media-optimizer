@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { api, type MediaDetail, mediaName } from '../api'
-import { useLanguages, useMyLanguages } from './MyLanguages'
-import { Button, ErrorNote, usePoll } from './ui'
+import { Button, ErrorNote } from './ui'
+import { useLanguages, useMyLanguages, usePoll } from './hooks'
 
 const TYPES = '.srt,.ass,.ssa,.vtt'
 const content = (file: File) => new Promise<string>((done, fail) => {

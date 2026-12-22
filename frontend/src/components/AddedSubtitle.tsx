@@ -1,7 +1,8 @@
 import { Check, FolderOpen, RefreshCw } from 'lucide-react'
 import { useState } from 'react'
 import { api, type Server, type Subtitle, type SystemStatus } from '../api'
-import { Button, ErrorNote, usePoll } from './ui'
+import { Button, ErrorNote } from './ui'
+import { usePoll } from './hooks'
 
 const timing = (s: Subtitle) => s.message?.includes('without comparing') ? 'Not compared with the speech'
   : s.scale !== null && Math.abs(s.scale - 1) >= 0.0005 ? 'Speed corrected to match the speech'

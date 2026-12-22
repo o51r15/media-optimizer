@@ -1,13 +1,16 @@
 import { CheckCircle2, XCircle } from 'lucide-react'
 import { api, type SystemStatus } from '../api'
+import AppInfo from '../components/AppInfo'
 import EngineSetup from '../components/EngineSetup'
-import { Card, ErrorNote, Page, usePoll } from '../components/ui'
+import { Card, ErrorNote, Page } from '../components/ui'
+import { usePoll } from '../components/hooks'
 
-export default function System() {
-  const { data: s, error } = usePoll(() => api.get<SystemStatus>('/api/system/status'), 10000)
-  const Row = ({ ok, label, detail }: { ok: boolean; label: string; detail?: string | null }) => (
+const Row = ({ ok, label, detail }: { ok: boolean; label: string; detail?: string | null }) => (
     <div className="flex items-start gap-2 py-1.5 text-sm">{ok ? <CheckCircle2 size={16} className="text-good mt-0.5" /> : <XCircle size={16} className="text-bad mt-0.5" />}
       <div><div>{label}</div><div className="text-xs text-muted break-all">{detail ?? 'not found'}</div></div></div>)
+
+export default function System() {
+  const { data: s, error, refresh } = usePoll(() => api.get<SystemStatus>('/api/system/status'), 10000)
   return (
     <Page title="System Status">
       <ErrorNote error={error} />
@@ -25,6 +28,7 @@ export default function System() {
           <div className="text-xs text-muted mt-2">"Automatic" only uses a GPU encoder after it has passed a real test encode on this machine.</div>
         </Card>
         <Card title="Application">
+          <div className="mb-2 md:hidden"><AppInfo version={s.version} updates={s.updates} refresh={refresh} /></div>
           <div className="text-sm">Version {s.version}</div>
           <div className="text-sm">Data folder <span className="text-muted break-all">{s.data_dir}</span></div>
           <div className="text-sm">Workers {!s.workers_running ? 'paused' : s.held ? `waiting: ${s.held}` : s.in_schedule ? 'running' : 'waiting for the processing hours'}</div>

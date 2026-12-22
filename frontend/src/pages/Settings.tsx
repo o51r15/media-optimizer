@@ -7,8 +7,9 @@ import ProcessingCards from '../components/ProcessingCards'
 import RunCard from '../components/RunCard'
 import SecretNote from '../components/SecretNote'
 import SubtitleSources, { SubtitleCredit } from '../components/SubtitleSources'
-import { openSetup } from '../components/Welcome'
-import { Button, Card, ErrorNote, Page, usePoll } from '../components/ui'
+import { Button, Card, ErrorNote, Page } from '../components/ui'
+import { openSetup } from '../components/setupEvent'
+import { usePoll } from '../components/hooks'
 
 const URL = '/api/integrations/opensubtitles'
 

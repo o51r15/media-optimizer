@@ -5,8 +5,9 @@ import FindSubtitles from '../components/FindSubtitles'
 import SubtitleProgress from '../components/SubtitleProgress'
 import SubtitleOverview from '../components/SubtitleOverview'
 import { SubtitleCredit } from '../components/SubtitleSources'
-import { SUB_STATUS_LABEL } from '../components/Status'
-import { Badge, Button, Empty, ErrorNote, Page, usePoll } from '../components/ui'
+import { Badge, Button, Empty, ErrorNote, Page } from '../components/ui'
+import { SUB_STATUS_LABEL } from '../components/statusLabels'
+import { usePoll } from '../components/hooks'
 
 const FILTERS: { status: string; label: string; count?: 'attention' | 'active' | 'done'; about: string; empty?: string }[] = [
   { status: '', label: 'Overview', about: 'What your movies and episodes have now, taken from the library scans. Looking at this page changes nothing.' },
@@ -64,8 +65,8 @@ export default function Subtitles() {
                     onClick={() => act(api.post(`/api/subtitles/${s.id}/approve`))}><Check size={14} /> Approve</Button>}
                   {['review_required', 'needs_review'].includes(s.status) && <Button title="Leave the subtitle as it is"
                     onClick={() => act(api.post(`/api/subtitles/${s.id}/reject`))}><X size={14} /> {s.status === 'review_required' ? 'Reject' : 'Dismiss'}</Button>}
-                  {['needs_review', 'failed'].includes(s.status) && !(s.origin === 'file' && s.size_bytes === null) && <Button title="Check this video's subtitles again"
-                    onClick={() => act(api.post('/api/subtitles/sync', { media_ids: [s.media_id], language: s.origin ? undefined : s.language ?? undefined }))}><RefreshCw size={14} /> Retry</Button>}
+                  {['needs_review', 'failed'].includes(s.status) && !(s.origin === 'file' && s.size_bytes === null) && <Button title="Retry this subtitle"
+                    onClick={() => act(api.post(`/api/subtitles/${s.id}/retry`))}><RefreshCw size={14} /> Retry</Button>}
                 </div>
               </div>
               {s.status === 'review_required' && s.preview.length > 0 && (

@@ -13,6 +13,17 @@ import os
 import posixpath
 import re
 
+# Network drives of this computer, {"M": r"\\server\share"}. A folder can be reached both ways, so
+# \\server\share\Media and M:\Media count as the same folder. Set once when the app starts.
+_shares: dict[str, str] = {}
+
+
+def same_drives(drives: dict[str, str]) -> None:
+    _shares.clear()
+    # Expand the letter to its full UNC path. This also handles a drive mapped
+    # below a share root, and several letters pointing at overlapping folders.
+    _shares.update({f"{letter.upper()}:": share.rstrip("\\/") for letter, share in drives.items()})
+
 
 def is_windows_path(path: str) -> bool:
     return bool(re.match(r"[A-Za-z]:[\\/]", path)) or path.startswith("\\\\")
@@ -26,7 +37,11 @@ def _parts(path: str) -> list[str]:
     """Path as comparable pieces; the first one tells drives, shares and / apart."""
     if is_windows_path(path):
         drive, rest = ntpath.splitdrive(path)
-        return [drive.replace("/", "\\"), *[p for p in re.split(r"[\\/]", rest) if p]]
+        drive = drive.replace("/", "\\")
+        if drive.upper() in _shares:
+            drive, prefix = ntpath.splitdrive(_shares[drive.upper()])
+            rest = prefix + rest
+        return [drive, *[p for p in re.split(r"[\\/]", rest) if p]]
     return ["/", *[p for p in path.split("/") if p]]
 
 
@@ -37,6 +52,14 @@ def _below(path: str, root: str) -> list[str] | None:
     if [fold(x) for x in p[:len(r)]] != [fold(x) for x in r] or ".." in p:
         return None
     return p[len(r):]
+
+
+def under_root(path: str, root: str) -> str | None:
+    """Use the library's drive spelling even when an import used a share alias."""
+    parts = _below(path, root)
+    if parts is None or is_windows_path(root) != is_windows_path(path):
+        return None
+    return (ntpath if is_windows_path(root) else posixpath).join(root, *parts)
 
 
 def contains(root: str, path: str) -> bool:
@@ -103,5 +126,7 @@ def sibling(remote: str, known_remote: str, known_local: str) -> str | None:
 
 def last_name(path: str) -> str:
     """The folder's own name; empty for a drive or /."""
+    if is_windows_path(path) and not ntpath.splitdrive(path)[1].strip("\\/"):
+        return ""
     parts = _parts(path)
     return parts[-1] if len(parts) > 1 else ""

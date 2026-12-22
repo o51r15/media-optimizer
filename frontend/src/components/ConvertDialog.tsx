@@ -1,5 +1,5 @@
 import { Check, FilePlus, Search, TriangleAlert } from 'lucide-react'
-import { type ReactNode, useEffect, useRef, useState } from 'react'
+import { type ReactNode, useEffect, useMemo, useRef, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { api, bytes, type Codec, FORMAT_HELP, type MediaDetail, type Profile, type Subtitle } from '../api'
 import AddSubtitleFile from './AddSubtitleFile'
@@ -7,18 +7,21 @@ import ConfirmDialog from './ConfirmDialog'
 import CustomSettings from './CustomSettings'
 import FindForMany from './FindForMany'
 import FindSubtitles from './FindSubtitles'
-import { type Draft, SCALE, toDraft } from './ProfileEditor'
-import SubtitleProgress, { WORKING } from './SubtitleProgress'
-import SubtitleTracks, { type Gone, languageNames, removal, SubtitlePicker, type TrackInfo, type TrackMode } from './SubtitleTracks'
-import { Button, useKeepOriginals, usePoll } from './ui'
+import SubtitleProgress from './SubtitleProgress'
+import SubtitleTracks, { type Gone, Removal, SubtitlePicker, type TrackInfo, type TrackMode } from './SubtitleTracks'
+import { Button } from './ui'
+import { type Draft, SCALE, toDraft } from './profileSettings'
+import { WORKING } from './progressText'
+import { languageNames } from './languages'
+import { useKeepOriginals, usePoll } from './hooks'
 
-export type Wanted = { media_ids?: number[]; series?: string }
+export type Wanted = { media_ids?: number[]; series?: string; only_eligible?: boolean }
 export type Choices = { custom?: Draft; profile?: string; codec?: string; hardware?: string; check_subtitles?: boolean
   subtitle_tracks?: TrackMode | 'choose'; keep_tracks?: number[]; remove_last?: boolean }
 type SubsKind = 'picture' | 'styled' | 'text' | 'none'
 type Lib = { adds_subtitles: boolean; subtitle_tracks: 'keep' | 'text' | 'languages'; name: string; protection_mode: string; profile: string; profile_name: string; description: string
   example: { original: string; converted: string } | null; codec: Codec | null; hardware: string; card_works: boolean; uses: 'cpu' | 'gpu'; quality: number | null; max_height: number | null; max_width: number | null; encoder: string; scale: string }
-type Preview = { ids: number[]; little_ids: number[]; blocked: { reason: string; count: number }[]; size_bytes: number; est_size_bytes: number
+type Preview = { single_id?: number | null; ids: number[]; little_ids: number[]; blocked: { reason: string; count: number }[]; size_bytes: number; est_size_bytes: number
   little_size_bytes: number; little_est_size_bytes: number; dynamic_hdr: { kept: number; lost: { reason: string; count: number }[]; name: string | null; checked: boolean }; total: number; hdr: number; uhd_hdr: number; subtitles: Partial<Record<SubsKind, number>>; little_subtitles: Partial<Record<SubsKind, number>>; opensubtitles: boolean; tracks: TrackInfo; seconds: number | null; libraries: Lib[] }
 
 const ORIGINALS: Record<string, string> = {
@@ -95,39 +98,52 @@ export default function ConvertDialog({ wanted, initialProfile, busy, onStart, o
   const [checkSubs, setCheckSubs] = useState(true)
   const [little, setLittle] = useState(false)
   const [tracks, setTracks] = useState<TrackMode | ''>('')
-  const [keep, setKeep] = useState<number[] | null>(null)
+  const [selection, setSelection] = useState<{ id: number; tracks: number[] } | null>(null)
+  const keep = selection?.tracks ?? null
   const [asking, setAsking] = useState(false)
   const [searching, setSearching] = useState(false)  // subtitles are being found for several movies
   const [finding, setFinding] = useState(false)
   const [adding, setAdding] = useState(false)
   const [watching, setWatching] = useState<number[]>([])  // subtitles whose check was seen running here
-  const [movie, setMovie] = useState<MediaDetail | null>(null)
+  const [detail, setMovie] = useState<MediaDetail | null>(null)
   const [data, setData] = useState<Preview | null>(null)
-  const [loading, setLoading] = useState(true)
-  const [error, setError] = useState<string | null>(null)
+  const request = useMemo(() => {
+    const choices = custom ? { custom } : { profile: profile || undefined, codec: codec || undefined, hardware: hardware || undefined }
+    if (selection) return { media_ids: [selection.id], ...choices, subtitle_tracks: 'choose', keep_tracks: selection.tracks }
+    return { ...wanted, ...choices, subtitle_tracks: tracks || 'auto' }
+  }, [wanted, profile, codec, hardware, custom, tracks, selection])
+  const [loaded, setLoaded] = useState<typeof request | null>(null)
+  const loading = loaded !== request
+  const [embedError, setEmbedError] = useState<string | null>(null)
+  const [embedding, setEmbedding] = useState(false)
+  const [problem, setError] = useState<string | null>(null)
+  const error = loading ? null : problem
   const { data: profiles } = usePoll(() => api.get<Profile[]>('/api/profiles'), 0)
   useEffect(() => { ref.current?.showModal() }, [])
   useEffect(() => {
     let old = false
-    setLoading(true); setError(null)
-    const choices = custom ? { custom } : { profile: profile || undefined, codec: codec || undefined, hardware: hardware || undefined }
-    const wait = setTimeout(() => api.post<Preview>('/api/queue/preview', { ...wanted, ...choices, subtitle_tracks: tracks || 'auto' })
-      .then(d => { if (!old) { setData(d); setLoading(false) } }).catch(e => { if (!old) { if (!custom) setData(null); setLoading(false); setError((e as Error).message) } }), custom ? 300 : 0)
+    const wait = setTimeout(() => api.post<Preview>('/api/queue/preview', request)
+      .then(d => { if (!old) { setData(d); setLoaded(request); setError(null) } })
+      .catch(e => { if (!old) { if (!custom) setData(null); setLoaded(request); setError((e as Error).message) } }), custom ? 300 : 0)
     return () => { old = true; clearTimeout(wait) }
-  }, [wanted, profile, codec, hardware, custom, tracks])
+  }, [request, custom])
   const every = data ? [...data.ids, ...data.little_ids] : []
-  const only = every.length === 1 ? every[0] : null
+  const only = selection?.id ?? data?.single_id ?? (wanted.media_ids?.length === 1 ? wanted.media_ids[0] : every.length === 1 ? every[0] : null)
   useEffect(() => {
     let old = false
-    if (only === null) setMovie(null)
-    else api.get<MediaDetail>(`/api/media/${only}`).then(d => { if (!old) setMovie(d) }).catch(() => {})
+    if (only !== null) api.get<MediaDetail>(`/api/media/${only}`).then(d => { if (!old) setMovie(d) }).catch(() => {})
     return () => { old = true }
   }, [only])
 
-  const { data: nextTo, refresh: refreshBeside } = usePoll(() => only === null ? Promise.resolve([]) : api.get<Subtitle[]>(`/api/media/${only}/subtitles`), watching.length ? 1500 : 0, [only, finding, adding])
-  const pending = nextTo?.filter(s => s.kind === 'sidecar' && s.is_text && s.size_bytes === null && WORKING.includes(s.status)) ?? []
-  const unseen = pending.map(s => s.id).filter(i => !watching.includes(i)).join()
-  useEffect(() => { if (unseen) setWatching(w => [...w, ...unseen.split(',').map(Number)]) }, [unseen])
+  const movie = detail?.id === only ? detail : null
+  const working = (s: Subtitle) => s.kind === 'sidecar' && s.is_text && s.size_bytes === null && WORKING.includes(s.status)
+  const { data: nextTo, refresh: refreshBeside } = usePoll(
+    () => only === null ? Promise.resolve([]) : api.get<Subtitle[]>(`/api/media/${only}/subtitles`),
+    watching.length ? 1500 : 0, [only, finding, adding], result => {
+      const ids = result.filter(working).map(s => s.id)
+      if (ids.length) setWatching(previous => [...new Set([...previous, ...ids])])
+    })
+  const pending = nextTo?.filter(working) ?? []
   const missed = nextTo?.filter(s => watching.includes(s.id) && s.size_bytes === null && !WORKING.includes(s.status)) ?? []
 
   const libs = data?.libraries ?? []
@@ -164,7 +180,7 @@ export default function ConvertDialog({ wanted, initialProfile, busy, onStart, o
   const canAdd = libs.some(l => l.adds_subtitles)
   const modes = [...new Set(libs.map(l => l.protection_mode))]
   const keepOriginals = useKeepOriginals()
-  const gone: Gone = modes.includes('auto_replace') ? 'converting' : modes.includes('manual_approval') && !keepOriginals ? 'approve' : null
+  const gone: Gone = modes.includes('auto_replace') ? 'converting' : modes.includes('manual_approval') && keepOriginals === false ? 'approve' : null
   const own2 = new Set(libs.map(l => l.subtitle_tracks))
   const list = movie?.probe?.subtitles ?? []
   const mode: TrackMode | '' = (tracks !== 'auto' && tracks) || (data?.tracks.auto ? 'auto' : own2.size === 1 ? libs[0].subtitle_tracks : '')
@@ -172,12 +188,14 @@ export default function ConvertDialog({ wanted, initialProfile, busy, onStart, o
   const kept = keep ?? usual  // what the app would keep by itself, until something is ticked by hand
   const removed = only !== null ? list.length - kept.length : data?.tracks.removed ?? 0
   const beside = nextTo?.filter(s => s.kind === 'sidecar' && s.is_text && s.size_bytes !== null) ?? []
-  const loses = keep && usual.some(i => !keep.includes(i)) ? removal(list, kept, canAdd ? beside.filter(f => f.embed) : [], gone) : null
+  const loses = keep && list.some((_, i) => !keep.includes(i)) ? <Removal list={list} keep={kept} added={canAdd ? beside.filter(f => f.embed) : []} originalDeleted={gone} /> : null
   const embed = (files: Subtitle[], on: boolean) => {
-    Promise.all(files.filter(f => !!f.embed !== on).map(f => api.put(`/api/subtitles/${f.id}/embed`, { embed: on }))).then(refreshBeside).catch(e => setError((e as Error).message))
+    setEmbedding(true)
+    setEmbedError(null)
+    Promise.all(files.filter(f => !!f.embed !== on).map(f => api.put(`/api/subtitles/${f.id}/embed`, { embed: on }))).then(refreshBeside).catch(e => { setEmbedError((e as Error).message); refreshBeside() }).finally(() => setEmbedding(false))
   }
-  const start = () => onStart({ media_ids: ids }, { ...(custom ? { custom } : { profile: profile || undefined, codec: codec || undefined, hardware: hardware || undefined }), check_subtitles: canAdd ? checkSubs : undefined,
-    ...(keep ? { subtitle_tracks: 'choose' as const, keep_tracks: keep, remove_last: true } : { subtitle_tracks: tracks || 'auto' as const }) })
+  const start = (confirmed = false) => onStart({ media_ids: ids }, { ...(custom ? { custom } : { profile: profile || undefined, codec: codec || undefined, hardware: hardware || undefined }), check_subtitles: canAdd ? checkSubs : undefined,
+    ...(keep ? { subtitle_tracks: 'choose' as const, keep_tracks: keep, remove_last: confirmed && !!loses } : { subtitle_tracks: tracks || 'auto' as const }) })
 
   return (
     <dialog ref={ref} aria-labelledby="convert-title" onCancel={e => { e.preventDefault(); if (!busy && !asking) onClose() }}
@@ -204,6 +222,7 @@ export default function ConvertDialog({ wanted, initialProfile, busy, onStart, o
           {data && <HdrNote data={data} format={custom ? custom.codec : format} loading={loading} />}
           <div role="status" aria-busy={loading} className={`space-y-3 ${loading && data ? 'opacity-50' : ''}`}>
             {error && <p className="text-bad">{error}</p>}
+            {embedError && <p role="alert" className="text-bad">{embedError}</p>}
             {!data && !error && <p className="text-muted">Working it out…</p>}
             {data && <>
               <div className="rounded-lg border border-line p-3 space-y-1">
@@ -212,14 +231,14 @@ export default function ConvertDialog({ wanted, initialProfile, busy, onStart, o
                 {!!libs.length && <More label="Details">{settings.join(' or ')} (a lower number is better quality). {width ? `Pictures wider than ${width} pixels are made smaller.` : heights.length === 1 && !heights[0] ? 'The picture size stays the same.' : `${heights.length > 1 ? 'In some libraries, pictures' : 'Pictures'} larger than ${heights.filter(Boolean).join('p or ')}p are made smaller.`} {slow ? 'Uses the processor.' : 'Uses your graphics card.'}{data.seconds && !little ? ' The time is based on earlier conversions on this computer.' : ''}</More>}
               </div>
               {data.blocked.filter(b => !(data.total === 1 && b.reason.startsWith('HDR video: H.264'))).map(b => <p key={b.reason} className="text-warn">Left out, {videos(b.count)}: {b.reason}.</p>)}
-              {!!data.little_ids.length && <div className="text-warn"><p>{videos(data.little_ids.length)} would hardly get smaller with these choices. The app throws away results that save too little, so {data.little_ids.length === 1 ? 'it is' : 'they are'} left out.</p>
+              {!!data.little_ids.length && <div className="text-warn"><p>{videos(data.little_ids.length)} may stay the same size or get larger. You can include them and review the verified result.</p>
                 <label className="mt-1.5 flex items-center gap-2 text-fg"><input type="checkbox" checked={little} onChange={e => setLittle(e.target.checked)} /> Try anyway, this is only an estimate</label></div>}
-              {!!ids.length && <div className="border-t-4 border-line-strong pt-5">
+              {(!!ids.length || only !== null) && <div className="border-t-4 border-line-strong pt-5">
                 <h3 className="text-xl font-semibold">Subtitles</h3>
                 {only !== null ? movie && <div className="mt-3 space-y-4" id="subtitle-choices">
                   <Option n={1} title="Choose from the subtitles you have" hint="In the movie, and files next to it. What is ticked goes into the new file.">
                     {list.length + beside.length > 0
-                      ? <SubtitlePicker info={data.tracks} list={list} files={beside} keep={kept} onKeep={setKeep} onEmbed={embed} canAdd={canAdd} originalDeleted={gone} coming={canAdd && pending.some(s => s.embed)} />
+                      ? <SubtitlePicker info={data.tracks} list={list} files={beside} keep={kept} onKeep={tracks => setSelection({ id: only, tracks })} onEmbed={embed} canAdd={canAdd} originalDeleted={gone} coming={canAdd && pending.some(s => s.embed)} />
                       : <p className="text-muted">This movie has no subtitles.</p>}</Option>
                   <Option n={2} title="Add a text subtitle" hint={`${subs('picture') + subs('none') > 0 ? 'This movie has no text subtitle in your language. ' : ''}Look for one online, or use a file you already have. Do this before you start.`}>
                     <div className="flex flex-wrap gap-2"><Button kind="soft" onClick={() => setFinding(true)}><Search size={14} /> Find text subtitles…</Button>
@@ -252,7 +271,7 @@ export default function ConvertDialog({ wanted, initialProfile, busy, onStart, o
                 const beside = m === 'manual_approval' || m === 'separate_output'
                 return <div key={m} className="border-t-4 border-line-strong pt-5">
                   <h3 className="text-xl font-semibold">What happens to your files{modes.length > 1 ? ` in ${l.map(x => x.name).join(', ')}` : ''}</h3>
-                  <p className="mt-1 text-muted">{ORIGINALS[m === 'manual_approval' && keepOriginals ? 'manual_keep' : m]}</p>
+                  <p className="mt-1 text-muted">{m === 'manual_approval' && keepOriginals === undefined ? 'Loading original file protection…' : ORIGINALS[m === 'manual_approval' && keepOriginals ? 'manual_keep' : m]}</p>
                   {beside && ex && <More label="Where the new file goes">In the same folder as the original, for example:<span className="block mt-1 text-fg break-words [overflow-wrap:anywhere]">{ex.converted}</span></More>}</div>
               })}
             </>}
@@ -263,12 +282,12 @@ export default function ConvertDialog({ wanted, initialProfile, busy, onStart, o
           {custom && data && !!ids.length && <span className={`max-sm:hidden text-sm tabular-nums ${loading ? 'opacity-50' : ''}`}>{bytes(from)} → about <b>{bytes(to)}</b></span>}
           {data && !!ids.length && removed > 0 && <button type="button" className="flex-1 text-right text-xs text-muted hover:text-fg" title="Show the subtitle choices" onClick={() => document.getElementById('subtitle-choices')?.scrollIntoView({ block: 'center' })}>
             Leaves out {removed} subtitle {removed === 1 ? 'track' : 'tracks'}. <span className="text-accent underline">Change</span></button>}
-          <Button kind="primary" disabled={busy || loading || !!error || !ids.length || (only !== null && !movie)} onClick={() => loses || pending.length || searching ? setAsking(true) : start()}>{busy ? 'Starting…' : 'Start converting'}</Button>
+          <Button kind="primary" disabled={busy || embedding || loading || !!error || !ids.length || (only !== null && !movie)} onClick={() => loses || pending.length || searching ? setAsking(true) : start()}>{busy ? 'Starting…' : 'Start converting'}</Button>
         </footer>
       </div>
       {asking && (loses || pending.length > 0 || searching) && <ConfirmDialog title={searching ? 'Subtitles are still being found' : pending.length ? 'A subtitle is still being checked' : 'Are you sure you want to remove these subtitles?'} confirmKind="danger" confirmLabel={pending.length || searching ? 'Start anyway' : 'Continue'}
         message={<>{searching && <p className="mb-3">Movies converted before their subtitle is found are made without it. You can keep this window open and start when the search is finished.</p>}{pending.length > 0 && <p className="mb-3">If you start now, the new file may be made without it. Choose Cancel to wait until it is ready.</p>}{loses}</>}
-        onConfirm={() => { setAsking(false); start() }} onCancel={() => setAsking(false)} />}
+        onConfirm={() => { setAsking(false); start(true) }} onCancel={() => setAsking(false)} />}
       {adding && only !== null && <AddSubtitleFile converting={canAdd} mediaId={only} onAdded={() => setAdding(false)} onClose={() => setAdding(false)} />}
       {finding && only !== null && <FindSubtitles converting={canAdd} mediaId={only} onClose={() => setFinding(false)} />}
     </dialog>

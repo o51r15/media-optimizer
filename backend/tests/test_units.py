@@ -107,11 +107,11 @@ def test_rules_dolby_vision_needs_review():
     assert not d.eligible and d.status == "review_required"
 
 
-def test_rules_efficient_source_skipped():
+def test_rules_efficient_source_is_a_choice():
     # 2 Mbps video + 1.5 Mbps DTS: already at balanced's target bits per pixel, so ~10% off the video.
     small = {**MEDIA, "video_codec": "hevc", "size_bytes": 3_500_000 * 7200 // 8, "bitrate": 3_500_000}
     d = rules.evaluate(small, LIB, profiles.get("balanced"))
-    assert d.status == "skipped"
+    assert d.eligible
     assert d.est_size_bytes == pytest.approx((2_000_000 * 0.9 + 1_500_000) * 7200 / 8)
 
 

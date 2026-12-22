@@ -1,5 +1,6 @@
 import { api, type SystemStatus } from '../api'
-import { Card, usePoll } from './ui'
+import { Card } from './ui'
+import { usePoll } from './hooks'
 
 /** Shown until every conversion program is found. */
 export default function EngineSetup() {

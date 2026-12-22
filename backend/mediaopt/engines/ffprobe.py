@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import subprocess
@@ -91,14 +92,10 @@ class MediaInfo:
 
 
 def _ratio(s: str | None) -> float | None:
-    if not s or s in ("0/0", "0"):
-        return None
     try:
-        if "/" in s:
-            n, d = s.split("/", 1)
-            return round(float(n) / float(d), 3) if float(d) else None
-        return float(s)
-    except ValueError:
+        v = float(Fraction(str(s)))
+        return round(v, 6) if math.isfinite(v) and v > 0 else None
+    except (ValueError, OverflowError, ZeroDivisionError):
         return None
 
 
@@ -114,7 +111,7 @@ def _bit_depth(stream: dict) -> int | None:
     if raw:
         return raw
     pf = stream.get("pix_fmt") or ""
-    m = re.search(r"p(\d{2})(le|be)?$", pf)
+    m = re.search(r"(?:p[024]?|gray|gbrp)(9|10|12|14|16)(?:le|be)?$", pf)
     if m:
         return int(m.group(1))
     return 8 if pf else None
@@ -127,7 +124,7 @@ def _detect_hdr(stream: dict) -> str | None:
     plus = any("2094-40" in k or "hdr10+" in k or "dynamic metadata" in k for k in kinds)
     transfer = (stream.get("color_transfer") or "").lower()
     if dv:
-        return "DV+HDR10" if transfer == "smpte2084" else "DV"
+        return {"smpte2084": "DV+HDR10", "arib-std-b67": "DV+HLG"}.get(transfer, "DV")
     if transfer == "smpte2084":
         return "HDR10+" if plus else "HDR10"
     if transfer == "arib-std-b67":
@@ -140,7 +137,7 @@ def parse_probe(data: dict) -> MediaInfo:
     streams = data.get("streams") or []
     info = MediaInfo(
         container=(fmt.get("format_name") or "").split(",")[0] or None,
-        duration_s=float(fmt["duration"]) if fmt.get("duration") else None,
+        duration_s=_ratio(fmt.get("duration")),
         bitrate=_int(fmt.get("bit_rate")),
         size_bytes=_int(fmt.get("size")),
         chapter_count=len(data.get("chapters") or []),
@@ -156,7 +153,8 @@ def parse_probe(data: dict) -> MediaInfo:
         info.video_codec = v.get("codec_name")
         info.width = _int(v.get("width"))
         info.height = _int(v.get("height"))
-        info.fps = _ratio(v.get("avg_frame_rate")) or _ratio(v.get("r_frame_rate"))
+        info.fps = next((r for k in ("avg_frame_rate", "r_frame_rate") if (r := _ratio(v.get(k))) and r <= 240),
+                        None)
         info.pix_fmt = v.get("pix_fmt")
         info.bit_depth = _bit_depth(v)
         info.color_transfer = v.get("color_transfer")
@@ -189,7 +187,7 @@ def parse_probe(data: dict) -> MediaInfo:
 
 
 def probe(path: str, ffprobe: str | None = None, timeout: int = 120) -> tuple[MediaInfo, dict]:
-    exe = ffprobe or find_executable("ffprobe")
+    exe = find_executable("ffprobe", ffprobe)
     if not exe:
         raise ProbeError("ffprobe not found")
     try:
@@ -198,6 +196,8 @@ def probe(path: str, ffprobe: str | None = None, timeout: int = 120) -> tuple[Me
         )
     except subprocess.TimeoutExpired as e:
         raise ProbeError(f"ffprobe timed out after {timeout}s") from e
+    except OSError as e:
+        raise ProbeError(f"could not start ffprobe: {e}") from e
     if proc.returncode != 0:
         raise ProbeError(proc.stderr.decode(errors="replace").strip()[:2000] or "ffprobe failed")
     try:
@@ -220,11 +220,11 @@ def hdr_static_metadata(path: str, ffprobe: str | None = None, timeout: int = 12
 
     Read from a frame because files often carry these only in the video stream, not the container.
     """
-    exe = ffprobe or find_executable("ffprobe")
+    exe = find_executable("ffprobe", ffprobe)
     if not exe:
         return {}
     try:
-        proc = subprocess.run([exe, "-v", "error", "-print_format", "json", "-select_streams", "v:0",
+        proc = subprocess.run([exe, "-v", "error", "-print_format", "json", "-select_streams", "V:0",
                                "-read_intervals", "%+#1", "-show_frames", path],
                               capture_output=True, timeout=timeout, check=False)
         frames = json.loads(proc.stdout.decode("utf-8", errors="replace")).get("frames") or []
@@ -243,7 +243,7 @@ def hdr_static_metadata(path: str, ffprobe: str | None = None, timeout: int = 12
 
 
 def version(ffprobe: str | None = None) -> str | None:
-    exe = ffprobe or find_executable("ffprobe")
+    exe = find_executable("ffprobe", ffprobe)
     try:
         return _version(exe, os.stat(exe).st_mtime_ns) if exe else None
     except OSError:

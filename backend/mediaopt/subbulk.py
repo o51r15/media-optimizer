@@ -11,7 +11,7 @@ from __future__ import annotations
 import json
 from dataclasses import asdict
 
-from . import subfetch
+from . import secrets, subfetch
 from .db import Database
 from .providers.base import LoginFailed, NotConfigured, ProviderError, QuotaExhausted, best_first
 
@@ -23,6 +23,10 @@ _ACTIVE = "status IN ('queued','syncing','applying')"
 
 def is_bulk(row: dict) -> bool:
     return (row["request"] or "").startswith("{")
+
+
+def is_retry(row: dict) -> bool:
+    return (row["request"] or "").startswith('[{"retry_source":')
 
 
 class Bulk:
@@ -74,15 +78,21 @@ class Bulk:
 
     # ---- one video -------------------------------------------------------
     def _sources(self, row: dict, state: dict) -> list:
-        wanted = json.loads(row["request"])["source"]
+        request = json.loads(row["request"])
+        wanted = request[0]["retry_source"] if is_retry(row) else request["source"]
         return [s for s in self.pool.subtitle_sources() if wanted in (None, s.id) and s.id not in state["skip"]]
 
     def search(self, row: dict, media: dict, lib: dict, most: int) -> tuple[list[dict], list[str]]:
         """The best candidates for ``row``, and what went wrong."""
-        state, problems, found = self._load(), [], []
+        retry = is_retry(row)
+        state = {"skip": {}, "strikes": {}} if retry else self._load()
+        problems, found = [], []
         query = subfetch.query_for(media, lib, row["language"], everything=True)
         query.forced = False
-        for s in self._sources(row, state):
+        sources = self._sources(row, state)
+        if retry and not sources:
+            return [], ["The chosen subtitle source is unavailable."]
+        for s in sources:
             try:
                 for n, c in enumerate(s.search(query), 1):
                     if not c.forced:
@@ -90,13 +100,14 @@ class Bulk:
                     if n >= 50:
                         break
                 state["strikes"].pop(s.id, None)
-            except (ProviderError, OSError) as e:
+            except (ProviderError, OSError, secrets.SecretStoreError) as e:
                 problems.append(f"{s.name}: {e}")
                 state["strikes"][s.id] = state["strikes"].get(s.id, 0) + 1
                 if isinstance(e, QuotaExhausted | LoginFailed | NotConfigured) or state["strikes"][s.id] >= STRIKES:
                     state["skip"][s.id] = f"{s.name}: {e}"
-        with self.db.tx():  # the search took a while: keep what was changed meanwhile, such as a stop
-            self._save({**self._load(), "skip": state["skip"], "strikes": state["strikes"]})
+        if not retry:
+            with self.db.tx():
+                self._save({**self._load(), "skip": state["skip"], "strikes": state["strikes"]})
         return [asdict(c) for c in best_first(found, query, bool(lib["allow_hearing_impaired"]))[:most]], problems
 
     def finished(self, row: dict, problems: dict[str, str]) -> None:

@@ -1,11 +1,8 @@
 import { X } from 'lucide-react'
 import { useState } from 'react'
 import { api } from '../api'
-import { ErrorNote, usePoll } from './ui'
-
-type Language = { code: string; name: string }
-export const useLanguages = () => usePoll(() => api.get<Language[]>('/api/subtitle-languages'), 0).data
-export const useMyLanguages = () => usePoll(() => api.get<{ subtitle_languages: string[] }>('/api/settings'), 0)
+import { ErrorNote } from './ui'
+import { useLanguages, useMyLanguages } from './hooks'
 
 /** A list of languages with at least one in it. The first one is the main one. */
 export function LanguagePicker({ value, onChange, disabled }: { value: string[]; onChange: (v: string[]) => void; disabled?: boolean }) {

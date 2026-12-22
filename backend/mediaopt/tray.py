@@ -15,6 +15,7 @@ Everything here is for Windows. ``Runner`` has no window, so it can be tested.
 
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import json
 import os
@@ -25,6 +26,7 @@ import time
 import urllib.error
 import urllib.request
 import winreg
+from collections.abc import Callable
 from pathlib import Path
 
 import pywintypes
@@ -35,13 +37,17 @@ import win32gui
 import winerror
 from win32com.shell import shell, shellcon
 
-from .config import Settings
+from .config import Settings, app_root, cli_command, runtime_executable
+from .startup_window import StartupWindow
+
+_local_open = urllib.request.build_opener(urllib.request.ProxyHandler({})).open
 
 TITLE = "Media Optimizer"
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 APPROVED_KEY = r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run"  # Task Manager's switch
 STOP_SECONDS = 60
 _ICON_EVENT, _REFRESH = win32con.WM_USER + 20, win32con.WM_USER + 21
+_OPEN_REQUEST = win32con.WM_APP + 1
 _MESSAGE_CLICKED = win32con.WM_USER + 5
 _OPEN, _PAUSE, _STARTUP, _MODE, _QUIT = 1, 2, 3, 4, 5
 
@@ -60,8 +66,14 @@ def starts_with_windows() -> bool:
         return True
 
 
+def _startup_command() -> str:
+    if getattr(sys, "frozen", False):
+        return f'"{sys.executable}" --quiet'
+    return subprocess.list2cmdline(cli_command("tray", "--quiet", gui=True))
+
+
 def start_with_windows(on: bool) -> None:
-    for key, value in ((APPROVED_KEY, None), (RUN_KEY, f'"{sys.executable}" --quiet' if on else None)):
+    for key, value in ((APPROVED_KEY, None), (RUN_KEY, _startup_command() if on else None)):
         try:
             with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, key, 0, winreg.KEY_SET_VALUE) as k:
                 if value:
@@ -78,14 +90,16 @@ class Runner:
 
     def __init__(self, settings: Settings, command: list[str] | None = None):
         self.url = f"http://127.0.0.1:{settings.port}"
-        self.command = command or [str(Path(sys.executable).with_name("MediaOptimizer.exe")), "run"]
+        self.command = command or cli_command("run", gui=False)
         self.process: subprocess.Popen | None = None
         self._restarts: list[float] = []
+        self.progress: tuple[str, int, int] | None = None
+        self.notify: Callable[[], None] | None = None
 
     def status(self) -> dict | None:
         """What the app says about itself, or None if it does not answer."""
         try:
-            with urllib.request.urlopen(f"{self.url}/api/system/status", timeout=10) as r:
+            with _local_open(f"{self.url}/api/system/status", timeout=10) as r:
                 s = json.load(r)
             return s if isinstance(s, dict) and "workers_running" in s else None
         except (OSError, ValueError):
@@ -93,11 +107,32 @@ class Runner:
 
     def pause(self, on: bool) -> None:
         request = urllib.request.Request(f"{self.url}/api/system/pause?paused={str(on).lower()}", method="POST")
-        urllib.request.urlopen(request, timeout=10).close()
+        _local_open(request, timeout=10).close()
 
     def start(self) -> None:
-        self.process = subprocess.Popen(self.command, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
-                                        stderr=subprocess.DEVNULL, creationflags=0x08000000)  # no window
+        self.progress = None
+        self.process = subprocess.Popen(self.command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                        stderr=subprocess.DEVNULL, creationflags=0x08000000,
+                                        env=dict(os.environ, MEDIAOPT_TRAY_PROGRESS="1"))
+        threading.Thread(target=self._read_progress, args=(self.process,), daemon=True).start()
+
+    def _read_progress(self, child: subprocess.Popen) -> None:
+        # This private pipe belongs to this launch. Old or partial records cannot survive a restart.
+        with child.stdout as stream:
+            for line in stream:
+                if child is not self.process:
+                    return
+                try:
+                    title, done, total = json.loads(line)
+                except (ValueError, TypeError):
+                    continue
+                if (not isinstance(title, str) or type(done) is not int or type(total) is not int
+                        or not 0 <= done <= total):
+                    continue
+                self.progress = (title, done, total)
+                if self.notify:
+                    with contextlib.suppress(pywintypes.error):
+                        self.notify()
 
     def wait_until_ready(self, seconds: float = 60) -> dict | None:
         end = time.monotonic() + seconds
@@ -159,10 +194,13 @@ def _tell(text: str, icon: int = win32con.MB_ICONINFORMATION, owner: int = 0) ->
 
 def _as_administrator(arguments: str) -> bool:
     """Run the installed program once with administrator rights. Windows asks the user first."""
+    exe = runtime_executable(gui=False)
+    params = arguments if getattr(sys, "frozen", False) else f"-m mediaopt {arguments}"
     try:
         started = shell.ShellExecuteEx(
             fMask=shellcon.SEE_MASK_NOCLOSEPROCESS, lpVerb="runas", nShow=win32con.SW_HIDE,
-            lpFile=str(Path(sys.executable).with_name("MediaOptimizer.exe")), lpParameters=arguments)
+            lpDirectory=str(exe.parent),
+            lpFile=str(exe), lpParameters=params)
     except pywintypes.error:
         return False  # "No" in the Windows question
     win32event.WaitForSingleObject(started["hProcess"], win32event.INFINITE)
@@ -175,6 +213,8 @@ class Tray:
         self.settings, self.runner = settings, runner
         self.last: dict | None = None
         self.busy = False
+        self.pending_open = False
+        self.startup: StartupWindow | None = None
         self._stop = threading.Event()
         self._taskbar = win32gui.RegisterWindowMessage("TaskbarCreated")  # Explorer started again
         wc = win32gui.WNDCLASS()
@@ -182,9 +222,13 @@ class Tray:
         wc.lpfnWndProc = {
             win32con.WM_DESTROY: self._destroyed, win32con.WM_CLOSE: self._closed, win32con.WM_COMMAND: self._command,
             win32con.WM_QUERYENDSESSION: lambda *_: 1, win32con.WM_ENDSESSION: self._signed_out,
-            _ICON_EVENT: self._clicked, _REFRESH: self._refresh, self._taskbar: self._show}
+            _ICON_EVENT: self._clicked, _REFRESH: self._refresh, _OPEN_REQUEST: self._request_open,
+            self._taskbar: self._show}
         win32gui.RegisterClass(wc)
         self.window = win32gui.CreateWindow(window_class, TITLE, 0, 0, 0, 0, 0, 0, 0, wc.hInstance, None)
+        self._window_class = window_class
+        self.startup_failed = False
+        self.runner.notify = lambda: win32gui.PostMessage(self.window, _REFRESH, 0, 0)
         self._image = self._load_image()
         self._shown = False
         self._show()
@@ -192,6 +236,17 @@ class Tray:
     # ---- showing ---------------------------------------------------------
     @staticmethod
     def _load_image() -> int:
+        root = app_root()
+        ico = (root / "mediaopt.ico") if root is not None else (
+            Path(__file__).resolve().parents[2] / "packaging" / "mediaopt.ico")
+        if ico.is_file():
+            try:
+                handle = win32gui.LoadImage(
+                    0, str(ico), win32con.IMAGE_ICON, 0, 0, win32con.LR_LOADFROMFILE | win32con.LR_DEFAULTSIZE)
+                if handle:
+                    return handle
+            except pywintypes.error:
+                pass
         try:
             large, small = win32gui.ExtractIconEx(sys.executable, 0)
             for extra in [*large, *small[1:]]:
@@ -203,6 +258,10 @@ class Tray:
         return win32gui.LoadIcon(0, win32con.IDI_APPLICATION)
 
     def _tip(self) -> str:
+        if not self.last and self.runner.progress and not self.startup_failed:
+            _, done, total = self.runner.progress
+            percent = f" {done * 100 // total}%" if total else ""
+            return f"{TITLE} · Checking interrupted work{percent}"
         return f"{TITLE}: {'starting' if self.busy else summary(self.last)}"[:127]
 
     def _show(self, *_):
@@ -218,6 +277,14 @@ class Tray:
         return 0
 
     def _refresh(self, *_):
+        if self.last:
+            self.runner.progress = None
+            if self.startup:
+                self.startup.hide()
+            if self.pending_open:
+                self.open()
+        elif self.startup:
+            self.startup.update(self.runner.progress, self.startup_failed)
         if self._shown:
             try:
                 win32gui.Shell_NotifyIcon(win32gui.NIM_MODIFY, (self.window, 0, win32gui.NIF_TIP, 0, 0, self._tip()))
@@ -238,10 +305,14 @@ class Tray:
             if self.busy:
                 continue
             if not self.runner.restart_if_ended():
+                self.startup_failed = True
+                win32gui.PostMessage(self.window, _REFRESH, 0, 0)
                 self.balloon("The app stopped and does not start again. Details are in "
                              f"{self.settings.logs_dir / 'app.log'}")
                 return
             self.last = self.runner.status()
+            if self._stop.is_set():
+                return
             win32gui.PostMessage(self.window, _REFRESH, 0, 0)
 
     # ---- using -----------------------------------------------------------
@@ -249,8 +320,23 @@ class Tray:
     def is_service(self) -> bool:
         return bool(self.last and self.last.get("service"))
 
+    def _request_open(self, *_):
+        self.open()
+        return 0
+
     def open(self) -> None:
-        os.startfile(self.runner.url)
+        if self.last:
+            self.pending_open = False
+            os.startfile(self.runner.url)
+            return
+        self.pending_open = True
+        try:
+            if not self.startup:
+                self.startup = StartupWindow(self._window_class, self._image)
+            self.startup.update(self.runner.progress, self.startup_failed)
+            self.startup.show()
+        except (OSError, pywintypes.error):
+            self.balloon("Media Optimizer is starting. Please wait for the dashboard to open.")
 
     def _clicked(self, _window, _message, _w, event):
         if event in (win32con.WM_LBUTTONUP, _MESSAGE_CLICKED):
@@ -260,7 +346,8 @@ class Tray:
         return 0
 
     def _menu(self) -> None:
-        self.last = self.runner.status()
+        if not self.busy and self.last:
+            self.last = self.runner.status()
         paused = bool(self.last and self.last.get("paused"))
         menu = win32gui.CreatePopupMenu()
 
@@ -304,14 +391,17 @@ class Tray:
 
     def _converting(self) -> bool:
         try:
-            with urllib.request.urlopen(f"{self.runner.url}/api/queue?status=preparing,converting,verifying,replacing",
+            with _local_open(f"{self.runner.url}/api/queue?status=preparing,converting,verifying,replacing",
                                         timeout=10) as r:
                 return bool(json.load(r))
         except (OSError, ValueError):
             return False
 
     def _ask_quit(self) -> None:
-        if not self.is_service and self._converting() and not _ask(
+        if not self.last and (self.runner.progress or self.busy) and not self.startup_failed:
+            if not _ask("Startup is still in progress. Quitting can restart recovery next time.\n\nQuit anyway?"):
+                return
+        elif not self.is_service and self._converting() and not _ask(
                 "A video is being converted. If you quit now, it starts again from the beginning the next time.\n\n"
                 "Quit anyway?"):
             return
@@ -332,10 +422,36 @@ class Tray:
             return
         self.busy = True
         self._refresh()
+        try:
+            self._switch_mode(to_service)
+        except OSError as e:
+            _tell(f"Could not switch modes: {e}", win32con.MB_ICONWARNING)
+            if not self.runner.status():
+                self.runner.start()
+        finally:
+            self.busy = False
+            self._refresh()
+
+    def _switch_mode(self, to_service: bool) -> None:
         self.runner.stop()
+        from . import folders
+        if to_service and any((self.settings.data_dir / "journal").glob("*.json")):
+            self.runner.start()
+            _tell("Resolve pending file recovery before switching to service mode.", win32con.MB_ICONWARNING)
+            return
+        # The elevated process consumes these hints only after Windows grants consent.
         if to_service:
-            write_network_paths(self.settings)
-        done = _as_administrator("mode service" if to_service else "mode signin")
+            pending = self.settings.data_dir / "service-drives"
+            pending.mkdir(exist_ok=True)
+            try:
+                folders.save_drives(pending, folders.my_drives())
+                done = _as_administrator("mode service")
+            finally:
+                with contextlib.suppress(OSError):
+                    (pending / folders.DRIVES_FILE).unlink(missing_ok=True)
+                    pending.rmdir()
+        else:
+            done = _as_administrator("mode signin")
         if done and to_service:
             start_with_windows(False)
         else:
@@ -344,8 +460,6 @@ class Tray:
             if not self.runner.status():  # refused, or not a service any more
                 self.runner.start()
         self.last = self.runner.wait_until_ready()
-        self.busy = False
-        self._refresh()
         if done:
             self.balloon("It now runs in the background, also when nobody is signed in." if to_service else
                          "It now runs while you are signed in.")
@@ -364,6 +478,8 @@ class Tray:
 
     def _destroyed(self, *_):
         self._stop.set()
+        if self.startup:
+            self.startup.destroy()
         if self._shown:
             try:
                 win32gui.Shell_NotifyIcon(win32gui.NIM_DELETE, (self.window, 0))
@@ -382,7 +498,7 @@ def write_network_paths(settings: Settings) -> None:
     if not drives:
         return
     folders.save_drives(settings.data_dir, drives)
-    if settings.db_path.exists():
+    if settings.db_path.exists() and not any((settings.data_dir / "journal").glob("*.json")):
         db = Database(settings.db_path)
         try:
             movein.use_network_paths(db, drives)
@@ -411,6 +527,15 @@ def _already_running(window_class: str):
 def main(arguments: list[str]) -> None:
     settings = Settings()
     window_class = f"MediaOptimizerTray{settings.port}"
+    if "--refresh-startup" in arguments:
+        # Run in the installing user's session. Preserve absent entries and Task Manager's disabled flag.
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_READ | winreg.KEY_SET_VALUE) as k:
+                winreg.QueryValueEx(k, TITLE)
+                winreg.SetValueEx(k, TITLE, 0, winreg.REG_SZ, _startup_command())
+        except FileNotFoundError:
+            pass
+        return
     if "--forget" in arguments or "--startup" in arguments:
         return start_with_windows("--startup" in arguments)
     if "--bring-in" in arguments:
@@ -425,8 +550,13 @@ def main(arguments: list[str]) -> None:
     lock = _already_running(window_class)
     if not lock:
         if not quiet:
-            runner.wait_until_ready()
-            os.startfile(runner.url)
+            # Forward repeated launches to the existing icon instead of opening a dead URL.
+            for _ in range(100):
+                window = win32gui.FindWindow(window_class, TITLE)
+                if window:
+                    win32gui.PostMessage(window, _OPEN_REQUEST, 0, 0)
+                    break
+                time.sleep(0.1)
         return None
     if not (running := runner.status()):
         from .movein import bring_in_mine
@@ -437,16 +567,19 @@ def main(arguments: list[str]) -> None:
                   f"were. The app starts without them.\n\n{type(e).__name__}: {e}", win32con.MB_ICONWARNING)
         runner.start()
     tray = Tray(settings, runner, window_class)
+    tray.last = running
     tray.busy = not running
+    if not quiet:
+        tray.open()
 
     def ready() -> None:
         tray.last = running or runner.wait_until_ready()
+        if tray._stop.is_set():
+            return
         tray.busy = False
         win32gui.PostMessage(tray.window, _REFRESH, 0, 0)
-        if tray.last and not quiet:
-            tray.open()
-        elif not tray.last:
-            tray.balloon(f"The app does not answer. Details are in {settings.logs_dir / 'app.log'}")
+        if not tray.last and not runner.progress:
+            tray.balloon(f"Still waiting for Media Optimizer. Details are in {settings.logs_dir / 'app.log'}")
         tray.watch()
     threading.Thread(target=ready, daemon=True).start()
     win32gui.PumpMessages()

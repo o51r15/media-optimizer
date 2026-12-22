@@ -3,7 +3,8 @@ import { type FormEvent, useState } from 'react'
 import { api, type SubtitleSource } from '../api'
 import MyLanguages from './MyLanguages'
 import SecretNote from './SecretNote'
-import { Button, Card, ErrorNote, usePoll } from './ui'
+import { Button, Card, ErrorNote } from './ui'
+import { usePoll } from './hooks'
 
 const URL = '/api/integrations/subsource'
 type SubSource = { key_set: boolean; refused: boolean; ready: boolean; error: string | null }

@@ -1,11 +1,17 @@
 import { type FormEvent, useState } from 'react'
 import { api, type SystemStatus } from '../api'
-import { type DecodeSpeeds } from './ProfileEditor'
-import { Button, Card, ErrorNote, usePoll } from './ui'
+import { Button, Card, ErrorNote } from './ui'
+import { type DecodeSpeeds } from './profileSettings'
+import { usePoll } from './hooks'
+
+type SplitSpeeds = Record<string, { base_fps: number; split_fps: number; size_ratio?: number }>
+type VerifySpeeds = Record<string, { cpu_fps: number; gpu_fps: number }>
 
 type Values = {
   cpu_workers?: number; gpu_workers?: number; processing_window?: { start: string; end: string } | null
   decode_check?: string; pause_while_streaming?: boolean; watch_rescan_minutes?: number; converted_suffix?: string; keep_dynamic_hdr?: boolean; keep_originals?: boolean; hw_decoding?: DecodeSpeeds
+  split_encode?: 'auto' | 'off'; gpu_verify?: 'auto' | 'off'; hw_split_encode?: SplitSpeeds; hw_verify?: VerifySpeeds
+  cpu_encoders?: Record<string, number>; hw_tested_version?: string | null
 }
 
 export default function ProcessingCards() {
@@ -72,6 +78,12 @@ export default function ProcessingCards() {
             <span>{label}<span className="block text-xs text-muted">{hint}</span></span></label>)}
       </fieldset>
       <p className="text-xs text-muted mt-3">Length, tracks, chapters and size are always checked.</p>
+      <label className="flex items-start gap-2 mt-4 pt-4 border-t border-line">
+        <input type="checkbox" className="mt-1" checked={(v.gpu_verify ?? 'auto') === 'auto'}
+          onChange={e => set('gpu_verify', e.target.checked ? 'auto' : 'off')} />
+        <span>Use the graphics card to check files faster (Automatic)<span className="block text-xs text-muted">Uses CUDA when the hardware test confirmed it is faster and detects damaged files. Falls back to the processor if needed.</span></span>
+      </label>
+      {v.hw_verify?.cuda && <p className="mt-2 ml-5 text-xs text-muted">4K file check: {v.hw_verify.cuda.cpu_fps.toFixed(0)} fps with the processor, <b>{v.hw_verify.cuda.gpu_fps.toFixed(0)}</b> fps with the graphics card. Falls back to the processor if needed.</p>}
     </Card>
 
     <div id="originals"><Card title="Originals" className="max-w-2xl text-sm mb-4">
@@ -86,11 +98,25 @@ export default function ProcessingCards() {
       {!!sys?.engines.dynamic_hdr.missing.length && <p className="mt-2 ml-5 text-warn">Not found: {sys.engines.dynamic_hdr.missing.join(', ')}. Without it, such videos can only be converted with the processor. See the Status page.</p>}
     </Card>
 
-    <Card title="Graphics card" className="max-w-2xl text-sm mb-4">
-      <p className="text-muted mb-3">A graphics encoder is used only after it has converted a short generated clip on this computer.</p>
+    <Card title="Graphics card & processor" className="max-w-2xl text-sm mb-4">
+      <p className="text-muted mb-3">A graphics encoder is used only after it has converted a short generated clip on this computer. Processor encoders are benchmarked at the same time.</p>
       {sys && <p className="mb-3">Ready to use: <b>{sys.verified_hw_encoders.join(', ') || 'none'}</b></p>}
+      {v.cpu_encoders && Object.keys(v.cpu_encoders).length > 0 && (
+        <p className="mb-3">Processor encoders: <b>{Object.entries(v.cpu_encoders).map(([name, fps]) => `${name} (${fps.toFixed(0)} fps)`).join(', ')}</b></p>
+      )}
+      {v.hw_tested_version && <p className="text-xs text-muted mb-3">Last tested on v{v.hw_tested_version}</p>}
       {Object.entries(v.hw_decoding ?? {}).map(([name, s]) => <p key={name} className="mb-3">Reading 4K video: {s.cpu_fps.toFixed(0)} frames per second with the processor, <b>{s.gpu_fps.toFixed(0)}</b> with the graphics card. Profiles set to Automatic use the faster one.</p>)}
-      <Button disabled={testing || !sys?.engines.handbrake.path} onClick={test}>{testing ? 'Testing, up to two minutes…' : 'Test graphics encoders'}</Button>
+      {Object.entries(v.hw_split_encode ?? {}).map(([name, s]) => {
+        const faster = s.base_fps > 0 && s.split_fps > 0 ? Math.round((1 - s.base_fps / s.split_fps) * 100) : 0
+        return <p key={name} className="mb-3">4K split-frame ({name}): {s.base_fps.toFixed(0)} fps default, <b>{s.split_fps.toFixed(0)} fps</b> split-frame{faster > 0 ? ` (${faster}% faster)` : ''}. Used automatically on 4K when 1 GPU worker is set.</p>
+      })}
+      {Object.entries(v.hw_verify ?? {}).map(([name, s]) => <p key={name} className="mb-3">4K file check ({name.toUpperCase()}): {s.cpu_fps.toFixed(0)} fps with the processor, <b>{s.gpu_fps.toFixed(0)} fps</b> with the graphics card.</p>)}
+      <label className="flex items-start gap-2 mb-3">
+        <input type="checkbox" className="mt-1" checked={(v.split_encode ?? 'auto') === 'auto'}
+          onChange={e => set('split_encode', e.target.checked ? 'auto' : 'off')} />
+        <span>Use split-frame encoding on 4K videos (Automatic)<span className="block text-xs text-muted">Uses dual NVIDIA encoders together on a single 4K H.265 or AV1 movie when 1 GPU worker is set and the test below shows a clear speedup.</span></span>
+      </label>
+      <Button disabled={testing || !sys?.engines.handbrake.path} onClick={test}>{testing ? 'Testing, up to two minutes…' : 'Test GPU & CPU encoders'}</Button>
       <div role="status">{result && (Object.keys(result).length ? <ul className="mt-3 space-y-1">
         {Object.entries(result).map(([name, ok]) => <li key={name}>{name}: <span className={ok ? 'text-good' : 'text-bad'}>{ok ? 'works' : 'does not work here'}</span></li>)}</ul>
         : <p className="mt-3 text-muted">HandBrake lists no graphics encoders on this computer.</p>)}</div>

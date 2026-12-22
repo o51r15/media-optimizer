@@ -2,10 +2,10 @@ import { Captions, LoaderCircle, Search, X } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { api, mediaName, type OpenSubtitles, type SubtitleGroup, type Subtitle, type SubtitleOverview as Overview, type SubtitleSource } from '../api'
-import { useLanguages, useMyLanguages } from './MyLanguages'
-import { left } from './JobSteps'
-import SubtitleProgress, { STEP } from './SubtitleProgress'
-import { Badge, Bar, Busy, Button, Empty, ErrorNote, usePoll } from './ui'
+import SubtitleProgress from './SubtitleProgress'
+import { Badge, Bar, Busy, Button, Empty, ErrorNote } from './ui'
+import { useLanguages, useMyLanguages, usePoll } from './hooks'
+import { left, STEP } from './progressText'
 
 const GROUPS: { id: SubtitleGroup; label: (l: string) => string; about: (l: string) => string; empty: (l: string) => string }[] = [
   { id: 'picture', label: () => 'Only picture subtitles', about: l => `The ${l} subtitles are pictures, so Plex may have to convert the whole video while you watch. A text subtitle avoids that.`, empty: l => `No video has only picture subtitles in ${l}.` },
@@ -48,9 +48,8 @@ export default function SubtitleOverview({ onFind, refreshKey }: { onFind: (id: 
   const [asking, setAsking] = useState(false)
   const [chosen, setChosen] = useState('')
   const [active, setActive] = useState(false)
-  const { data, error, refresh } = usePoll(() => api.get<Overview>(`/api/subtitles/overview?limit=${limit}${group ? `&group=${group}` : ''}${chosen ? `&language=${chosen}` : ''}`), active ? 1500 : 3000, [group, limit, refreshKey, chosen])
-  const running = !!data?.now || !!data?.bulk?.running
-  useEffect(() => setActive(running), [running])
+  const { data, error, refresh } = usePoll(() => api.get<Overview>(`/api/subtitles/overview?limit=${limit}${group ? `&group=${group}` : ''}${chosen ? `&language=${chosen}` : ''}`), active ? 1500 : 3000, [group, limit, refreshKey, chosen],
+    result => setActive(!!result.now || !!result.bulk?.running))
   const languages = useLanguages()
   const mine = useMyLanguages().data?.subtitle_languages ?? []
   const { data: sources } = usePoll(() => api.get<SubtitleSource[]>('/api/subtitle-sources'), 10000)

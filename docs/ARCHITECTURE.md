@@ -55,12 +55,13 @@ Data dir (outside the source tree):  mediaopt.db · journal/ · work/ · logs/ �
 
 ## Safe replacement (spec §12)
 
-1. Copy the verified output next to the original as a hidden `.name.mediaopt-staged` file, hashing while copying, then re-read and compare (works across drives and SMB, never assumes atomic moves).
-2. Re-check the original's size and modification time against the values captured when the job was queued.
-3. Rename original → `.name.mediaopt-original`, then staged → final name. Both are renames inside one folder.
-4. Recovery mode moves the original into `.mediaopt-recovery/` (or the library's recovery folder) with a verified copy if it crosses drives; replace mode deletes it. Approving does what the setting `keep_originals` says: off by default, so the original is deleted, but only while the new file is in place with the size that was verified. An original that is still in use is deleted at the next start.
+1. Store the verified output's SHA-256 digest with the job. Verify size, modification time and file identity across the verification step. A pending job without this digest needs a fresh conversion.
+2. Stage a uniquely named copy beside the original, or rename the waiting file when it is already there. Compare its digest with the recorded value and check the original's size and modification time. Refuse an existing original backup.
+3. Record the swap in `journal/<id>.json`. Rename the original to a unique backup, then move the staged file to the final path. Check the final size and digest before disposing of the backup. A failed live swap restores the backup even when the original and final path are identical.
+4. In recovery mode, move the original to the recovery folder. In deletion mode, try to remove it. Record the outcome in SQLite before clearing the journal. A locked original stays pending. On startup the app rechecks the final file before retrying. Older journals without a digest retain the backup.
+5. If a folder is unavailable or file identity is ambiguous, preserve the journal and report the failure. A job interrupted before its journal was created returns to review only if its original matches and its waiting output passes the digest check. Otherwise it moves to History for inspection.
 
-Every step is written to `journal/<id>.json` first. On start-up, unfinished journals are rolled back (before the swap) or forward (after it). Tests simulate a crash at each step.
+Schema 13 adds `verified_sha256`, `replacement_state` and `recovered_bytes` to jobs. The dashboard separates the difference in file sizes from confirmed savings. Only a deleted original without other hard links contributes to space freed. Retained copies, pending deletions and prior versions with unknown outcomes contribute no confirmed savings. The app does not track subsequent manual deletion of recovery files.
 
 **Hardlinks:** the new file is a new inode renamed over the path, so a hardlinked copy (for example one still seeding in qBittorrent) is never modified. The UI marks hardlinked files and the result message explains that space is only freed once the other link goes.
 
@@ -78,7 +79,11 @@ Every Convert button opens `ConvertDialog.tsx`; only its Start button posts to `
 
 ## Waiting for approval
 
-A job converts and checks the file in the working folder. With manual approval the result is then copied next to the original, compared byte by byte, and named with the converted ending. Until the decision, scans and the folder watcher skip it (`jobs.pending_outputs`). Approving renames it within the folder, under the same journal as before; rejecting deletes it. If the folder cannot be written to, the file stays in the working folder and the Review page says so. Approval is refused if the file changed size after it was checked.
+Since 0.1.7.11, Windows review jobs can reuse the destination check. A read handle open from the start of the copy check prevents ordinary writes while allowing reads and renames. The worker retains up to 128 such handles in memory. At each rename it compares the saved digest, volume and file IDs, size, last write time and single-link status using open handles. For the final name it denies renames until the backup decision is complete. Reject requests deletion through a handle to that same file. Protection requires a filesystem that honors Windows sharing and stable file IDs. It cannot detect out-of-band storage corruption.
+
+After shutdown, eviction, lost protection or an unsupported operation, a full read is required. A fresh check of the staged file can itself be reused for the final name if protection holds. Recovery always uses the saved digest and a full read. Handles never enter the journal or database.
+
+A job converts and checks the file in the working folder. With manual approval the result is then copied next to the original, compared byte by byte, and named with the converted ending. Until the decision, scans and the folder watcher skip it (`jobs.pending_outputs`). Approval uses the journalled replacement described above. Rejection deletes the waiting file only if its contents still match. A changed or older unverified file remains in place. If the library folder is read-only, the waiting file stays in the working folder.
 
 `POST /api/jobs/ID/open` shows a job's file in Explorer or plays it. The request names a job and never a path, only video files are opened, and it is refused in the service, which has no desktop. There the page offers to copy the path.
 
@@ -102,7 +107,7 @@ Off by default, per library (`watcher.py`). Two settings: *Watch this folder for
 
 * **Two ways to notice a file.** watchdog change notifications, plus a rescan every 15 minutes (setting `watch_rescan_minutes`) for network shares, where notifications are unreliable, and for files that arrived while the app was off.
 * **Baseline.** The first complete scan after watching is switched on records what is already there. Only files that appear or change after that are new, so switching it on never queues a whole library.
-* **Finished files only.** Size and modification time must stay the same for the library's settle time (2 minutes by default), and on Windows no other program may have the file open. A file that is still being seeded or played therefore waits.
+* **Finished files only.** A non-empty file must keep the same size and modification time for the library's settle time (2 minutes by default). On Windows, the watcher permits shared readers and waits for writers or exclusive locks. It keeps newer events that arrive during a probe.
 * **Never our own files.** Files marked as converted, the recovery and working folders, and a file just put in place by a job do not count as new. A different file that replaces an optimised one, such as an upgrade, does.
 
 The usual rules and protection mode still apply to queued files.
@@ -224,4 +229,8 @@ There are two programs with the same code. `MediaOptimizer.exe` is the app, the 
 * **Background service.** The tray program notices it through `/api/system/status` and then only opens and pauses it.
 * Changing between them runs `MediaOptimizer.exe mode service|signin` with administrator rights. It is started from the icon and not from the web page, so a page can never ask for those rights.
 * Both use one data folder, writable for the service account and for the person who installed it.
-* A library added by drive letter is stored by its network address if that opens, so that it also works for the service. Older ones are changed when the service takes over.
+* When merging older installations, service job IDs stay fixed. Imported IDs move above the service range, and the job paths and journals follow the imported files. A temporary SQLite table holds the journal map until publication finishes, so a restart can complete that step.
+* Path matching expands mapped drives to their full network folders before comparing components. The longest matching folder wins, including drives mapped below a share root.
+* A library added by drive letter is stored by its network address if that opens, so that it also works for the service. Database changes for service mode wait for elevation. Pending journals must be resolved before remapping.
+* If two installations have unfinished conversions for the same path, both jobs are held for inspection. Before replay, the worker matches each journal to library records and checks the current root. History can acknowledge manual recovery after the video is restored and backup and staging paths are clear.
+* All launch modes restrict the server to loopback. The HTTP layer checks local hostnames, browser origins and cross-site requests. See [Security](SECURITY.md) for the local trust boundary.

@@ -10,10 +10,10 @@ import re
 from dataclasses import dataclass
 from pathlib import PurePath
 
-_SXXEYY = re.compile(r"[Ss](\d{1,2})[ ._-]?[Ee](\d{1,3})")
-_NXNN = re.compile(r"\b(\d{1,2})x(\d{2,3})\b")
+_SXXEYY = re.compile(r"[Ss](\d{1,4})[ ._-]?[Ee](\d{1,3})")
+_NXNN = re.compile(r"\b(\d{1,4})x(\d{2,3})\b")
 _YEAR = re.compile(r"[\(\[ ._-]((?:19|20)\d{2})[\)\] ._-]")
-_SEASON_DIR = re.compile(r"^(?:season|series|s)[ ._-]?(\d{1,2})$", re.I)
+_SEASON_DIR = re.compile(r"^(?:season|series|s)[ ._-]?(\d{1,4})$", re.I)
 _JUNK = re.compile(r"[._]+")
 
 
@@ -44,10 +44,12 @@ def parse(rel_path: str, kind: str) -> ParsedName:
         series = None
         # Prefer "Series/Season 01/file" folder layout.
         if parts:
-            top = parts[0]
+            index = next((i for i in range(len(parts) - 1, -1, -1)
+                          if _SEASON_DIR.match(parts[i].strip())), len(parts))
+            top = parts[max(0, index - 1)]
             series = _clean(_YEAR.sub(" ", f" {top} ")) or _clean(top)
-            if season is None and len(parts) > 1:
-                sm = _SEASON_DIR.match(parts[1].strip())
+            if season is None and index < len(parts):
+                sm = _SEASON_DIR.match(parts[index].strip())
                 if sm:
                     season = int(sm.group(1))
         if not series:
@@ -56,12 +58,13 @@ def parse(rel_path: str, kind: str) -> ParsedName:
         return ParsedName(title=title or stem, series=series, season=season, episode=episode)
 
     # Movies: "Title (Year)/Title (Year) [quality].mkv"
-    source = parts[0] if parts else stem
-    ym = _YEAR.search(f" {source} ") or _YEAR.search(f" {stem} ")
-    year = int(ym.group(1)) if ym else None
-    title = source
-    if ym:
-        idx = f" {title} ".find(ym.group(0))
-        if idx > 0:
-            title = f" {title} "[:idx]
-    return ParsedName(title=_clean(title) or stem, year=year)
+    fallback = None
+    for source in (parts[-1:] + [stem]):
+        source = re.split(r"(?i)(?:^|[ ._\[\(-])(?:\d{3,5}x\d{3,5}|\d{3,4}[pi])(?=$|[ ._\]\)-])", source)[0] or source
+        fallback = fallback or _clean(source)
+        candidates = [m for m in re.finditer(r"(?<![^\W_])(?:19|20)\d{2}(?![^\W_])", source)
+                      if _clean(source[:m.start()])]
+        if candidates:
+            ym = next((m for m in candidates if source[m.start()-1] in "(["), candidates[-1])
+            return ParsedName(title=_clean(source[:ym.start()]), year=int(ym.group()))
+    return ParsedName(title=fallback or stem)

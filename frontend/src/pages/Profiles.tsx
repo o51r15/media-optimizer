@@ -2,8 +2,10 @@ import { Copy, FileUp, Pencil, Plus, Trash2 } from 'lucide-react'
 import { type ChangeEvent, useRef, useState } from 'react'
 import { api, type Profile } from '../api'
 import ConfirmDialog from '../components/ConfirmDialog'
-import ProfileEditor, { type Draft, FORMATS, NEW_PROFILE, toDraft } from '../components/ProfileEditor'
-import { Button, Card, ErrorNote, Page, usePoll } from '../components/ui'
+import ProfileEditor from '../components/ProfileEditor'
+import { Button, Card, ErrorNote, Page } from '../components/ui'
+import { type Draft, FORMATS, NEW_PROFILE, toDraft } from '../components/profileSettings'
+import { usePoll } from '../components/hooks'
 
 type Full = Profile & Record<string, unknown> & { builtin: boolean; used_by: string[] }
 type Imported = { profile: Partial<Draft>; notes: string[] }

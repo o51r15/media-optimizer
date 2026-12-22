@@ -11,6 +11,8 @@ from urllib.parse import urlsplit
 
 import httpx
 
+from .base import MAX_SUBTITLE_BYTES
+
 
 class ServiceError(RuntimeError):
     pass
@@ -35,7 +37,13 @@ def call(name: str, url: str, method: str, path: str, headers: dict[str, str],
     """Make one request and return the decoded JSON (None for an empty answer), or the bytes if ``raw``."""
     try:
         with httpx.Client(timeout=timeout, transport=transport, follow_redirects=False, trust_env=False) as c:
-            r = c.request(method, url + path, headers={"Accept": "application/json", **headers}, **kw)
+            with c.stream(method, url + path, headers={"Accept": "application/json", **headers}, **kw) as r:
+                limit = MAX_SUBTITLE_BYTES if raw else 32 * 1024 * 1024
+                payload = bytearray()
+                for chunk in r.iter_bytes():
+                    if len(payload) + len(chunk) > limit:
+                        raise ServiceError(f"{name} returned more than {limit} bytes")
+                    payload.extend(chunk)
     except httpx.TimeoutException:
         raise ServiceError(f"{name} did not answer in time") from None
     except httpx.HTTPError as e:
@@ -48,10 +56,10 @@ def call(name: str, url: str, method: str, path: str, headers: dict[str, str],
     if r.status_code >= 400:
         raise ServiceError(f"{name} answered with error {r.status_code}")
     if raw:
-        return r.content
-    if not r.content:
+        return bytes(payload)
+    if not payload:
         return None
     try:
-        return r.json()
+        return json.loads(payload)
     except (json.JSONDecodeError, UnicodeDecodeError):
         raise ServiceError(f"the answer from {url} does not look like {name}") from None

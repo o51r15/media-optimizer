@@ -1,4 +1,5 @@
 export type Media = {
+  last_output_size?: number | null
   id: number; library_id: number; kind: string; path: string; rel_path: string; title: string | null
   year: number | null; series: string | null; season: number | null; episode: number | null
   size_bytes: number; est_size_bytes: number | null; container: string | null; duration_s: number | null
@@ -28,7 +29,7 @@ export type MediaDetail = Media & {
     bit_depth?: number | null; hdr?: string | null; chapter_count?: number
     audio?: ProbeAudioTrack[]; subtitles?: ProbeSubtitleTrack[]
   } | null
-  jobs: { id: number; status: string; profile: string; message: string | null; created_at: string; finished_at: string | null }[]
+  jobs: { id: number; status: string; profile: string; source_size: number; output_size: number | null; message: string | null; created_at: string; finished_at: string | null }[]
 }
 export type Subtitle = {
   origin: string | null; release: string | null; output_path: string | null; is_text: number; size_bytes: number | null; embed: number
@@ -45,13 +46,13 @@ export type Job = {
   created_at: string; started_at: string | null; finished_at: string | null; path: string
   title: string | null; series: string | null; season: number | null; episode: number | null
   resolution: string | null; video_codec: string | null
-  checking?: boolean; checks_subtitles: number; asks_first: number
+  content_verified: boolean; replacement_state?: string | null; checking?: boolean; checks_subtitles: number; asks_first: number
   steps: { name: 'prepare' | 'subtitles' | 'convert' | 'verify' | 'save'; seconds: number; running: boolean }[]
 }
 export type Library = {
   id: number; name: string; kind: 'movies' | 'tv' | 'other'; root_path: string; temp_path: string | null
   recovery_path: string | null; profile: string; enabled: number; watch: number; min_size_bytes: number
-  min_savings_pct: number; protection_mode: string; hardware: string; add_synced_subtitles: number
+  protection_mode: string; hardware: string; add_synced_subtitles: number
   auto_optimize: number; settle_seconds: number
   subtitle_tracks: 'keep' | 'text' | 'languages'; download_subtitles: number; subtitle_languages: string[]; allow_hearing_impaired: number; ignore_patterns: string[]
   reachable: boolean; disk: { total: number; used: number; free: number } | null
@@ -61,7 +62,7 @@ export type Bucket = { k: string; n: number; s: number }
 export type Stats = {
   files: number; bytes: number; eligible_files: number; estimated_recoverable_bytes: number
   by_codec: Bucket[]; by_resolution: Bucket[]; disks?: { path: string; total: number; used: number; free: number }[]
-  actual_recovered_bytes?: number; completed_jobs?: number; failed_jobs?: number
+  actual_recovered_bytes?: number; compression_savings_bytes?: number; completed_jobs?: number; failed_jobs?: number
   largest?: Partial<Media>[]
 }
 export type SubtitleGroup = 'picture' | 'missing' | 'unchecked' | 'synced'
@@ -85,8 +86,10 @@ export type Server = {
   webhook_last: { event: string; at: number } | null
 }
 export type SystemStatus = {
+  updates: import('./releases').UpdateStatus
   secret_store: { secure: boolean; name: string | null }
   version: string; data_dir: string; service: boolean; can_open_files: boolean; workers_running: boolean; verified_hw_encoders: string[]
+  hw_tested_version?: string | null; hw_test_needed?: boolean; cpu_encoders?: Record<string, number>
   paused: boolean; held: string | null; in_schedule: boolean
   ui_hash?: string | null
   counts?: { queue: number; review: number; subtitles: number }
@@ -124,7 +127,9 @@ export const api = {
 }
 
 export const mediaName = (m: { series: string | null; season: number | null; episode: number | null; title: string | null; path: string }) =>
-  m.series ? `${m.series} S${String(m.season).padStart(2, '0')}E${String(m.episode).padStart(2, '0')}` : (m.title ?? m.path)
+  m.series && m.season != null && m.episode != null
+    ? `${m.series} S${String(m.season).padStart(2, '0')}E${String(m.episode).padStart(2, '0')}`
+    : (m.title || m.series || m.path)
 
 export async function syncSubtitles(body: { media_ids?: number[]; series?: string }): Promise<string> {
   const r = await api.post<{ queued: number; skipped: number }>('/api/subtitles/sync', body)
@@ -139,6 +144,13 @@ export function bytes(n: number | null | undefined): string {
   while (v >= 1024 && i < u.length - 1) { v /= 1024; i++ }
   return `${n < 0 ? '-' : ''}${v.toFixed(v >= 100 || i === 0 ? 0 : 1)} ${u[i]}`
 }
+/** Explain legacy size rejections without changing the recorded job or hiding verification failures. */
+export function historyMessage(job: { status: string; message: string | null; source_size: number; output_size: number | null }) {
+  const match = job.message?.match(/^rejected: savings above threshold \(([\d.]+)% \(min ([\d.]+)%\)\)$/)
+  if (job.status !== 'rejected' || !match || !job.output_size || job.source_size <= job.output_size) return job.message
+  return `⚠️ Minimum savings not reached. Your conversion saved ${match[1]}% (${bytes(job.source_size - job.output_size)}), below your configured minimum of ${match[2]}%. Your original file was kept.`
+}
+
 export function duration(s: number | null | undefined): string {
   if (!s) return '–'
   const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60)

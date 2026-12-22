@@ -1,5 +1,6 @@
 import { api, type SystemStatus } from '../api'
-import { Card, usePoll } from './ui'
+import { Card } from './ui'
+import { usePoll } from './hooks'
 
 /** How the app runs, and how to change it. Changing needs Windows' permission, so it is done from the icon. */
 export default function RunCard() {

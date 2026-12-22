@@ -1,12 +1,16 @@
 import {
-  Activity, Captions, CheckCircle2, Cog, Film, FolderTree, Gauge, History, LayoutDashboard,
+  Activity, ArrowUpCircle, Captions, CheckCircle2, Cog, ExternalLink, Film, FolderTree, Gauge, History, LayoutDashboard,
   Layers, ListOrdered, Moon, RefreshCw, ScrollText, Server, Settings, SlidersHorizontal, Sun, Tv,
 } from 'lucide-react'
 import { type ReactNode, useEffect, useState } from 'react'
 import { NavLink, Outlet } from 'react-router-dom'
 import { api, type SystemStatus } from '../api'
-import { Button, usePoll } from './ui'
+import { releaseStatus } from '../releases'
+import AppInfo from './AppInfo'
+import { Button } from './ui'
+import UpdateBenchmarkModal from './UpdateBenchmarkModal'
 import Welcome from './Welcome'
+import { usePoll } from './hooks'
 
 type Item = { to: string; label: string; icon: ReactNode; badgeKey?: 'queue' | 'review' | 'subtitles'; tone?: 'accent' | 'warn' }
 const NAV: { group: string; items: Item[] }[] = [
@@ -42,7 +46,7 @@ function loadedUiHash(): string | null {
 export default function Layout() {
   const [light, setLight] = useState(() => localStorage.getItem('theme') === 'light')
   const [clientHash] = useState<string | null>(loadedUiHash)
-  const { data: sys } = usePoll(() => api.get<SystemStatus>('/api/system/status'), 5000)
+  const { data: sys, refresh } = usePoll(() => api.get<SystemStatus>('/api/system/status'), 5000)
 
   useEffect(() => {
     document.documentElement.classList.toggle('light', light)
@@ -50,6 +54,7 @@ export default function Layout() {
   }, [light])
 
   const counts = sys?.counts
+  const update = sys?.updates && releaseStatus(sys.version, sys.updates)
   const staleUi = !!(clientHash && sys?.ui_hash && clientHash !== sys.ui_hash)
   const port = typeof window !== 'undefined' && window.location.port ? `:${window.location.port}` : ''
 
@@ -85,12 +90,13 @@ export default function Layout() {
           ))}
         </nav>
         <div className="border-t border-line px-4 py-2.5 space-y-2">
-          {sys && (
+          {sys && <>
+            <AppInfo version={sys.version} updates={sys.updates} refresh={refresh} />
             <div className="text-[11px] text-muted leading-tight">
               <div>{sys.service ? 'Background service' : 'Your account'}{port ? ` · ${port}` : ''}</div>
               <div className="opacity-75">v{sys.version}</div>
             </div>
-          )}
+          </>}
           <button onClick={() => setLight(!light)} className="flex items-center gap-2 text-xs text-muted hover:text-fg">
             {light ? <Moon size={14} /> : <Sun size={14} />} {light ? 'Dark theme' : 'Light theme'}
           </button>
@@ -98,20 +104,29 @@ export default function Layout() {
       </aside>
       <nav className="md:hidden fixed bottom-0 inset-x-0 z-10 bg-panel border-t border-line flex justify-around py-2" aria-label="Mobile">
         {([
-          ['/', <LayoutDashboard size={18} />, 0, ''],
-          ['/movies', <Film size={18} />, 0, ''],
-          ['/tv', <Tv size={18} />, 0, ''],
-          ['/queue', <Activity size={18} />, counts?.queue ?? 0, 'bg-accent'],
-          ['/review', <CheckCircle2 size={18} />, counts?.review ?? 0, 'bg-warn'],
-          ['/system', <Cog size={18} />, 0, ''],
-        ] as const).map(([to, icon, count, dot]) => (
+          ['/', LayoutDashboard, 0, ''],
+          ['/movies', Film, 0, ''],
+          ['/tv', Tv, 0, ''],
+          ['/queue', Activity, counts?.queue ?? 0, 'bg-accent'],
+          ['/review', CheckCircle2, counts?.review ?? 0, 'bg-warn'],
+          ['/system', Cog, 0, ''],
+        ] as const).map(([to, Icon, count, dot]) => (
           <NavLink key={to} to={to} className="relative p-2 text-muted">
-            {icon}
+            <Icon size={18} />
             {count > 0 && <span className={`absolute top-1.5 right-1.5 h-2 w-2 rounded-full ${dot}`} />}
           </NavLink>
         ))}
       </nav>
       <main className="flex-1 min-w-0 max-md:pb-14 flex flex-col">
+        {!staleUi && update?.release && (
+          <div role="status" className="flex flex-wrap items-center gap-x-4 gap-y-1 px-4 md:px-6 py-2 bg-good/10 border-b border-good/30 text-sm shrink-0">
+            <span className="flex items-center gap-2 font-medium"><ArrowUpCircle size={16} className="text-good" />{update.message}</span>
+            <a className="inline-flex items-center gap-1 font-medium text-accent underline underline-offset-2"
+              href={update.release} target="_blank" rel="noopener noreferrer">
+              {update.action}<ExternalLink size={14} />
+            </a>
+          </div>
+        )}
         {staleUi && (
           <div role="status" className="flex flex-wrap items-center justify-between gap-2 px-6 py-2 bg-accent/15 border-b border-accent/40 text-sm shrink-0">
             <span>Media Optimizer was updated. Reload to use the new interface.</span>
@@ -123,6 +138,7 @@ export default function Layout() {
         </div>
       </main>
       <Welcome />
+      <UpdateBenchmarkModal sys={sys} staleUi={staleUi} onDone={refresh} />
     </div>
   )
 }

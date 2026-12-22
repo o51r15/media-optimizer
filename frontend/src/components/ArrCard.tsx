@@ -1,7 +1,8 @@
 import { type FormEvent, useState } from 'react'
 import { api, type ArrFolder, type Server } from '../api'
 import SecretNote from './SecretNote'
-import { Button, Card, ErrorNote, usePoll } from './ui'
+import { Button, Card, ErrorNote } from './ui'
+import { useServer } from './hooks'
 
 const PORT = { radarr: 7878, sonarr: 8989 }
 const when = (s: number) => new Date(s * 1000).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' })
@@ -38,19 +39,6 @@ export function ServerForm({ s, busy, keyLabel, hint, port, onSave }: {
       <div className="md:col-span-2"><Button type="submit" kind="primary" disabled={busy}>Save</Button></div>
     </form>
   )
-}
-
-export function useServer(app: string) {
-  const url = `/api/integrations/${app}`
-  const { data, error, refresh } = usePoll(() => api.get<Server>(url), 10000)
-  const [err, setErr] = useState<string | null>(null)
-  const [busy, setBusy] = useState(false)
-  const act = (p: Promise<unknown>) => {
-    setBusy(true)
-    return p.then(() => { setErr(null); return true }).catch(e => { setErr(String(e.message)); return false })
-      .finally(() => { setBusy(false); refresh() })
-  }
-  return { url, data, error: error ?? err, busy, act }
 }
 
 export default function ArrCard({ app }: { app: 'radarr' | 'sonarr' }) {

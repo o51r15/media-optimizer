@@ -3,7 +3,7 @@ name: Windows installer
 on:
   workflow_dispatch:
   push:
-    tags: ["v*"]
+    tags: ["v*", "[0-9]*"]
 permissions:
   contents: read
 jobs:
@@ -11,15 +11,15 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v6
         with:
           node-version: "22"
       - name: Inno Setup
-        run: choco install innosetup --yes --no-progress
+        run: if (!(Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) { choco install innosetup --yes --no-progress }
       - name: Test
         working-directory: backend
         run: |
@@ -28,7 +28,7 @@ jobs:
           python -m pytest -q
       - name: Build
         run: ./scripts/build-installer.ps1
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: installer
           path: build/installer/*.exe

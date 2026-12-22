@@ -19,15 +19,19 @@ import sys
 import threading
 import time
 
+import ntsecuritycon as rights
 import pywintypes
 import servicemanager
 import win32api
+import win32con
+import win32file
+import win32security
 import win32service
 import win32serviceutil
 import win32ts
 import winerror
 
-from .config import Settings
+from .config import Settings, cli_command, is_packaged
 from .logfile import log_to_file
 
 NAME = "MediaOptimizer"
@@ -98,27 +102,91 @@ def _service_sid() -> str:
     return "S-1-5-80-" + "-".join(map(str, parts))
 
 
-def _people() -> set[str]:
-    """Who is installing. The administrator who said yes can be someone else than the person signed in."""
+def _process_sid() -> str:
+    """The current account may have a valid token but no resolvable name on a hosted runner."""
+    token = win32security.OpenProcessToken(win32api.GetCurrentProcess(), win32con.TOKEN_QUERY)
+    try:
+        sid = win32security.GetTokenInformation(token, win32security.TokenUser)[0]
+        return win32security.ConvertSidToStringSid(sid)
+    finally:
+        token.Close()
+
+
+def _people_sids() -> set[str]:
+    """Include a different interactive user when an administrator approves setup for them."""
+    users = {_process_sid()}
     here = win32ts.WTS_CURRENT_SERVER_HANDLE
     session = win32ts.ProcessIdToSessionId(os.getpid())
-    name, domain = (win32ts.WTSQuerySessionInformation(here, session, x)
-                    for x in (win32ts.WTSUserName, win32ts.WTSDomainName))
-    return {win32api.GetUserNameEx(win32api.NameSamCompatible), *([f"{domain}\\{name}"] if name else [])}
+    name = win32ts.WTSQuerySessionInformation(here, session, win32ts.WTSUserName)
+    if name:
+        domain = win32ts.WTSQuerySessionInformation(here, session, win32ts.WTSDomainName)
+        account = f"{domain}\\{name}" if domain else name
+        if account.casefold() != win32api.GetUserNameEx(win32api.NameSamCompatible).casefold():
+            # Resolve before changing any permissions. Never silently omit a second user.
+            sid = win32security.LookupAccountName(None, account)[0]
+            users.add(win32security.ConvertSidToStringSid(sid))
+    return users
 
 
 def _protect_data_folder() -> None:
-    """Everyone may read; only administrators, the service and the installing user may change files."""
+    """Keep explicit grants for custom service identities and remove legacy broad read access."""
     settings = Settings()
     settings.ensure_dirs()
-    subprocess.run(["icacls", str(settings.data_dir), "/inheritance:r", "/grant:r", "*S-1-5-18:(OI)(CI)F",
-                    "*S-1-5-32-544:(OI)(CI)F", "*S-1-5-32-545:(OI)(CI)RX", f"*{_service_sid()}:(OI)(CI)M",
-                    *(f"{user}:(OI)(CI)M" for user in sorted(_people()))],
-                   check=True, capture_output=True, creationflags=0x08000000)
+    # On clean machines the service SID can be unmapped. Set permissions without resolving names.
+    modify = rights.FILE_GENERIC_READ | rights.FILE_GENERIC_WRITE | rights.FILE_GENERIC_EXECUTE | rights.DELETE
+    grants = {sid: modify for sid in {_service_sid(), *_people_sids()}}
+    grants.update({"S-1-5-18": rights.FILE_ALL_ACCESS, "S-1-5-32-544": rights.FILE_ALL_ACCESS})
+
+    def protect(path, root=False):
+        # Open the entry itself. Refuse links and junctions in the elevated data tree.
+        handle = win32file.CreateFile(
+            str(path), win32con.READ_CONTROL | win32con.WRITE_DAC,
+            win32con.FILE_SHARE_READ | win32con.FILE_SHARE_WRITE, None, win32con.OPEN_EXISTING,
+            win32con.FILE_FLAG_BACKUP_SEMANTICS | 0x00200000, None)  # FILE_FLAG_OPEN_REPARSE_POINT
+        try:
+            file_info = win32file.GetFileInformationByHandle(handle)
+            flags = file_info[0]
+            if flags & win32con.FILE_ATTRIBUTE_REPARSE_POINT:
+                raise OSError(f"Unexpected link in data folder: {path}")
+            folder = flags & win32con.FILE_ATTRIBUTE_DIRECTORY
+            if not folder and file_info[7] > 1:
+                raise OSError(f"Unexpected hard link in data folder: {path}")
+            info = win32security.DACL_SECURITY_INFORMATION
+            desc = win32security.GetSecurityInfo(handle, win32security.SE_FILE_OBJECT, info)
+            acl = desc.GetSecurityDescriptorDacl()
+            if acl is None:
+                acl = win32security.ACL()
+            for index in reversed(range(acl.GetAceCount())):
+                (kind, attrs), _, sid, *_ = acl.GetAce(index)
+                if attrs & win32security.INHERITED_ACE:
+                    if root:
+                        acl.DeleteAce(index)
+                elif kind == win32security.ACCESS_ALLOWED_ACE_TYPE:
+                    key = win32security.ConvertSidToStringSid(sid)
+                    if key in grants or key == "S-1-5-32-545":
+                        acl.DeleteAce(index)
+            inherit = win32security.OBJECT_INHERIT_ACE | win32security.CONTAINER_INHERIT_ACE
+            acl.SetEntriesInAcl([{
+                "AccessPermissions": mask, "AccessMode": win32security.GRANT_ACCESS,
+                "Inheritance": inherit if folder else 0,
+                "Trustee": {"TrusteeForm": win32security.TRUSTEE_IS_SID,
+                            "TrusteeType": win32security.TRUSTEE_IS_UNKNOWN,
+                            "Identifier": win32security.ConvertStringSidToSid(key)},
+            } for key, mask in grants.items()])
+            if root:
+                info |= win32security.PROTECTED_DACL_SECURITY_INFORMATION
+            win32security.SetSecurityInfo(handle, win32security.SE_FILE_OBJECT, info, None, None, acl, None)
+            if folder:
+                for child in path.iterdir():
+                    protect(child)
+        finally:
+            handle.Close()
+
+    protect(settings.data_dir, root=True)
 
 
 def _install(scm, handle) -> None:
-    command = f'"{sys.executable}" service run'
+    command = subprocess.list2cmdline(cli_command("service", "run", gui=False))
     auto = win32service.SERVICE_AUTO_START
     if handle:
         win32service.ChangeServiceConfig(handle, win32service.SERVICE_NO_CHANGE, auto, win32service.SERVICE_NO_CHANGE,
@@ -157,13 +225,27 @@ def change_mode(mode: str) -> None:
     if mode not in ("service", "signin"):
         sys.exit("usage: MediaOptimizer mode service|signin")
     if mode == "service":
+        from . import folders, movein
+        from .db import Database
+        settings = Settings()
+        pending = settings.data_dir / "service-drives"
+        if any((settings.data_dir / "journal").glob("*.json")):
+            raise RuntimeError("finish pending recovery before switching to the service")
+        drives = folders.mapped_drives(pending)
         command("install")
+        if drives and settings.db_path.exists():
+            db = Database(settings.db_path)
+            try:
+                movein.use_network_paths(db, drives)
+                folders.save_drives(settings.data_dir, drives)
+            finally:
+                db.close()
         command("start")
     else:
         command("remove")
         try:
             _protect_data_folder()
-        except (OSError, pywintypes.error, subprocess.CalledProcessError) as e:
+        except (OSError, pywintypes.error) as e:
             sys.exit(f"could not prepare the data folder: {e}")
 
 
@@ -172,7 +254,7 @@ def command(action: str) -> None:
         return _run()
     if action not in ("install", "remove", "start", "stop"):
         sys.exit("usage: MediaOptimizer service install|remove|start|stop")
-    if action == "install" and not getattr(sys, "frozen", False):
+    if action == "install" and not is_packaged():
         sys.exit("Only the installed program can be a service.")
     os.environ["MEDIAOPT_SERVICE"] = "1"
     try:
@@ -192,5 +274,5 @@ def command(action: str) -> None:
             _stop(handle)
             if action == "remove":
                 win32service.DeleteService(handle)
-    except (pywintypes.error, RuntimeError, subprocess.CalledProcessError) as e:
+    except (pywintypes.error, RuntimeError, OSError) as e:
         sys.exit(f"service {action} failed: {getattr(e, 'strerror', None) or e}")

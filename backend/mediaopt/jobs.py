@@ -39,6 +39,9 @@ def enqueue(db: Database, media_ids: list[int], profile: str | None = None, prio
             if not m or m["missing"]:
                 skipped.append({"media_id": mid, "reason": "not found"})
                 continue
+            if db.one("SELECT 1 FROM jobs WHERE media_id=? AND replacement_state IN ('deferred','pending')", (mid,)):
+                skipped.append({"media_id": mid, "reason": "unresolved replacement; check the recovery log"})
+                continue
             prof = profile or m["lib_profile"]
             if codec:
                 prof = profiles.get(f"{prof.partition('@')[0]}@{codec}", db)["key"]
@@ -74,8 +77,10 @@ def enqueue(db: Database, media_ids: list[int], profile: str | None = None, prio
 def list_jobs(db: Database, statuses: tuple[str, ...] | None = None, limit: int = 500) -> list[dict]:
     sql = ("SELECT j.id, j.media_id, j.profile, j.status, j.priority, j.position, j.hardware, j.progress, "
            "j.fps, j.eta_s, j.source_size, j.output_size, j.output_path, j.engine_version, j.message, j.attempts, "
-           "j.steps, j.created_at, j.started_at, j.finished_at, m.path, m.title, m.series, m.season, m.episode, "
-           "m.resolution, m.video_codec, l.protection_mode='manual_approval' AS asks_first, "
+           "j.verified_sha256 IS NOT NULL AS content_verified, j.replacement_state, j.steps, j.created_at, "
+           "j.started_at, j.finished_at, m.path, m.title, m.series, m.season, m.episode, "
+           "m.resolution, m.video_codec, "
+           "(l.protection_mode='manual_approval' OR j.status='review_required') AS asks_first, "
            "COALESCE(j.check_subtitles, l.add_synced_subtitles OR l.download_subtitles) AS checks_subtitles "
            "FROM jobs j JOIN media_files m ON m.id=j.media_id JOIN libraries l ON l.id=m.library_id")
     params: list = []
@@ -87,7 +92,8 @@ def list_jobs(db: Database, statuses: tuple[str, ...] | None = None, limit: int 
     params.append(limit)
     rows = db.query(sql, params)
     names = {k: profiles.name_of(k, db) for k in {r["profile"] for r in rows}}
-    return [{**r, "profile_name": names[r["profile"]], "steps": step_times(r["steps"])} for r in rows]
+    return [{**r, "content_verified": bool(r["content_verified"]), "profile_name": names[r["profile"]],
+             "steps": step_times(r["steps"])} for r in rows]
 
 
 def step_times(steps: str | None) -> list[dict]:
@@ -166,13 +172,25 @@ def append_log(db: Database, job_id: int, text: str, max_len: int = 200_000) -> 
 
 def move(db: Database, job_id: int, before_job_id: int | None) -> None:
     """Reorder: place job before another (or at the end when None)."""
-    if before_job_id is None:
-        pos = db.one("SELECT COALESCE(MAX(position),0)+1 AS p FROM jobs")["p"]
-    else:
-        target = db.one("SELECT position FROM jobs WHERE id=?", (before_job_id,))
-        prev = db.one("SELECT MAX(position) AS p FROM jobs WHERE position < ?", (target["position"],))
-        pos = ((prev["p"] if prev["p"] is not None else target["position"] - 1) + target["position"]) / 2
-    db.execute("UPDATE jobs SET position=? WHERE id=?", (pos, job_id))
+    with db.tx():
+        def queued(key):
+            item = db.one("SELECT priority, position FROM jobs WHERE id=? AND status='queued'", (key,))
+            if not item:
+                raise QueueError("the selected job is no longer queued")
+            return item
+        queued(job_id)
+        if before_job_id == job_id:
+            return
+        if before_job_id is None:
+            last = db.one("SELECT MIN(priority) AS priority, MAX(position)+1 AS p FROM jobs WHERE status='queued'")
+            priority, pos = last["priority"], last["p"]
+        else:
+            target = queued(before_job_id)
+            priority = target["priority"]
+            prev = db.one("SELECT MAX(position) AS p FROM jobs WHERE status='queued' AND priority=? AND position < ?",
+                          (priority, target["position"]))["p"]
+            pos = ((prev if prev is not None else target["position"] - 1) + target["position"]) / 2
+        db.execute("UPDATE jobs SET priority=?, position=? WHERE id=?", (priority, pos, job_id))
 
 
 def retry(db: Database, job_id: int) -> None:

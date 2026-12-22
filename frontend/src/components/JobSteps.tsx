@@ -1,12 +1,7 @@
 import { Check, FastForward } from 'lucide-react'
 import { api, type Job } from '../api'
 import { Bar, Busy, Button } from './ui'
-
-export const left = (s: number | null) => {
-  if (s == null) return ''
-  const h = Math.floor(s / 3600), m = Math.ceil((s % 3600) / 60)
-  return `about ${h ? `${h} h ${m} min` : m > 1 ? `${m} min` : 'a minute'} left`
-}
+import { left } from './progressText'
 
 const NAMES = { prepare: 'Prepare', subtitles: 'Check subtitles', convert: 'Convert', verify: 'Verify', save: 'Save' }
 const clock = (s: number) => {
@@ -24,7 +19,7 @@ export function JobTimes({ job }: { job: Job }) {
 
 /** Where a running conversion is: the steps, how far the current one is, and the time left for it. */
 export default function JobSteps({ job, onDone, onError }: { job: Job; onDone?: () => void; onError?: (m: string) => void }) {
-  const steps = ['Prepare', ...(job.checks_subtitles || job.checking || job.steps.some(s => s.name === 'subtitles') ? ['Check subtitles'] : []), 'Convert', 'Verify', 'Save', ...(job.asks_first ? ['Your approval'] : [])]
+  const steps = ['Prepare', ...(job.checks_subtitles || job.checking || job.steps.some(s => s.name === 'subtitles') ? ['Check subtitles'] : []), 'Convert', 'Verify', 'Save', ...(job.asks_first && job.status !== 'replacing' ? ['Your approval'] : [])]
   const running = job.steps.find(s => s.running)
   const now = running ? NAMES[running.name] : job.checking ? 'Check subtitles' : ({ preparing: 'Prepare', converting: 'Convert' } as Record<string, string>)[job.status] ?? 'Verify'
   const at = steps.indexOf(now)

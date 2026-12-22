@@ -166,12 +166,16 @@ def test_episode_search_uses_numbers_and_show_id(site, provider, tmp_path):
 
 
 def test_download_is_cached_and_quota_recorded(site, provider, video):
-    site.add(site.by_hash, 1, "hello")
+    site.add(site.by_hash, 1, _srt("hello"))
     c = next(provider.search(_query(video)))
-    assert provider.download(c).read_text() == "hello"
-    assert provider.download(c).read_text() == "hello"
+    assert provider.download(c).read_text() == _srt("hello")
+    assert provider.download(c).read_text() == _srt("hello")
     assert site.count("/download") == 1 and site.count("/login") == 1
     assert provider.status()["quota"] == {"remaining": 19, "allowed": 20, "reset_at": MIDNIGHT}
+
+
+def _srt(line):
+    return f"1\n00:00:01,000 --> 00:00:02,000\n{line}\n\n"
 
 
 def _candidate(n=1):
@@ -181,7 +185,7 @@ def _candidate(n=1):
 def test_quota_is_never_exceeded_and_resets(site, tmp_path):
     now = [NOW]
     p = _provider(site, Database(tmp_path / "p.db"), tmp_path / "c", clock=lambda: now[0])
-    site.texts = {1: "a", 2: "b"}
+    site.texts = {1: _srt("a"), 2: _srt("b")}
     site.remaining = 1
     p.download(_candidate(1))
     with pytest.raises(osub.QuotaExhausted, match="2026-12-16 00:00 UTC"):
@@ -190,7 +194,7 @@ def test_quota_is_never_exceeded_and_resets(site, tmp_path):
     now[0] = MIDNIGHT + 1
     site.remaining = 20
     assert p.status()["quota"]["remaining"] is None
-    assert p.download(_candidate(2)).read_text() == "b"
+    assert p.download(_candidate(2)).read_text() == _srt("b")
 
 
 def test_quota_used_up_elsewhere(site, provider):
@@ -217,10 +221,18 @@ def test_refused_login_is_not_repeated(site, provider, tmp_path):
     assert provider.check_account()["quota"]["remaining"] == 20
 
 
+def test_expired_token_during_search(site, provider, video):
+    provider.check_account()
+    provider._token_until = NOW - 1
+    site.add(site.by_hash, 2)
+    assert next(provider.search(_query(video))).file_id == 2
+    assert site.count("/login") == 2
+
+
 def test_expired_token_signs_in_again(site, provider):
     provider.check_account()
     site.valid_tokens.clear()
-    site.texts[1] = "a"
+    site.texts[1] = _srt("a")
     provider.download(_candidate())
     assert site.count("/login") == 2 and site.remaining == 19
 

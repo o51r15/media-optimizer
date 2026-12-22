@@ -24,13 +24,12 @@ class AudioChoice:
 
 def is_lossless(codec: str, profile: str | None) -> bool:
     if codec == "dts":
-        return bool(profile) and "HD" in profile.upper()
+        return bool(profile) and ("HD MA" in profile.upper() or "MASTER AUDIO" in profile.upper())
     return codec in _LOSSLESS or codec.startswith("pcm_")
 
 
 def _wanted(language: str | None, languages: list[str]) -> bool:
-    code = _lang(language)
-    return not languages or code == "und" or code in {_lang(x) for x in languages}
+    return not languages or in_languages(language, languages)
 
 
 def choose_audio(profile: dict, audio: Sequence[AudioTrack]) -> list[AudioChoice]:
@@ -107,7 +106,7 @@ def is_selective(profile: dict) -> bool:
 
 def mixdown(channels: int | None) -> tuple[str, int]:
     """HandBrake's name for the layout and its channel count. Its E-AC3 and AAC encoders stop at 5.1."""
-    return {1: ("mono", 1), 2: ("stereo", 2)}.get(channels or 6, ("5point1", 6))
+    return {1: ("mono", 1), 2: ("stereo", 2)}.get(channels or 6, ("5point1", min(6, channels or 6)))
 
 
 def expected(profile: dict, source: MediaInfo) -> MediaInfo:

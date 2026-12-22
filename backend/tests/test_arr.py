@@ -281,3 +281,18 @@ def test_one_message_for_a_whole_season(app_env, server, tmp_path):
     now[0] = 31
     hub.tick()
     assert server.commands == [("sonarr", {"name": "RescanSeries", "seriesId": 3})]
+
+
+def test_network_drive_and_its_share_are_the_same_folder():
+    """A TV library added as \\\\server\\share\\Media\\Shows still matches a Plex folder mapped to M:\\Media\\Shows."""
+    from mediaopt import pathmap
+    maps = [{"remote": "H:\\Media\\Shows", "local": "M:\\Media\\Shows"}]
+    video = "\\\\Desktop-x\\h\\Media\\Shows\\Show\\Season 1\\e01.mkv"
+    try:
+        assert pathmap.to_remote(video, maps) == video  # not known yet
+        pathmap.same_drives({"M": "\\\\Desktop-x\\h"})
+        assert pathmap.to_remote(video, maps) == "H:\\Media\\Shows\\Show\\Season 1\\e01.mkv"
+        assert pathmap.contains("M:\\Media", video) and pathmap.contains("\\\\DESKTOP-X\\H\\Media", "M:\\Media\\x")
+        assert not pathmap.contains("M:\\Media", "\\\\Desktop-x\\other\\Media\\x")
+    finally:
+        pathmap.same_drives({})

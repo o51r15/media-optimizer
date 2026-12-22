@@ -75,7 +75,9 @@ def test_manual_approval_flow(app_env, library):
     assert after["video_codec"] == "hevc" and after["optimized_profile"] == "storage_saver"
     assert after["audio_count"] == 2 and after["subtitle_count"] == 1
     stats = client.get("/api/stats").json()
-    assert stats["actual_recovered_bytes"] > 0
+    assert stats["actual_recovered_bytes"] == 0
+    assert stats["compression_savings_bytes"] == len(original_bytes) - final.stat().st_size
+    assert stats["completed_jobs"] == 1
 
 
 def test_dry_run_never_touches_media(app_env, library):
@@ -95,22 +97,25 @@ def test_auto_replace_hdr_preserved(app_env, library):
     m = _media(client, "HDR Sample")
     client.post("/api/queue", json={"media_ids": [m["id"]], "profile": "uhd_hdr"})
     job = _run_next(app)
-    # Either replaced with HDR intact, or rejected for size; never replaced with HDR lost.
+    # Either replaced with HDR intact, or held for review; never replaced with HDR lost.
     assert "FAIL HDR preserved" not in job["log"], job["log"][-1500:]
     if job["status"] == "completed":
         assert client.get(f"/api/media/{m['id']}").json()["hdr"] == "HDR10"
 
 
-def test_threshold_rejects_and_keeps_original(app_env, library):
-    app, client, lib_id = _setup(app_env, library, protection_mode="auto_replace")
+@pytest.mark.parametrize("mode", ["manual_approval", "auto_replace", "auto_recovery"])
+def test_below_old_limit_preserves_both_for_approval(app_env, library, mode):
+    app, client, lib_id = _setup(app_env, library, protection_mode=mode)
     client.patch(f"/api/libraries/{lib_id}", json={"min_savings_pct": 99.9})
     m = _media(client, "Big Buck Test")
     before = Path(m["path"]).read_bytes()
     jobs.enqueue(app.state.db, [m["id"]])
     job = _run_next(app)
-    assert job["status"] == "rejected" and "savings above threshold" in job["message"]
+    assert job["status"] == "review_required" and job["verified_sha256"]
     assert Path(m["path"]).read_bytes() == before
-    assert not Path(job["output_path"]).exists()
+    assert Path(job["output_path"]).stat().st_size == job["output_size"]
+    if mode != "manual_approval":
+        assert "previous automatic replacement limit" in job["message"]
 
 
 def test_source_modified_during_queue(app_env, library):

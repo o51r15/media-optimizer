@@ -6,13 +6,12 @@ the Windows account that runs the app.
 
 from __future__ import annotations
 
-import sys
 from pathlib import Path
 
 import keyring
 import keyring.errors
 
-from .config import APP_NAME
+from .config import APP_NAME, app_root
 
 # The places where the operating system itself encrypts what is stored.
 _SECURE = {"keyring.backends.Windows": "Windows Credential Manager", "keyring.backends.macOS": "macOS Keychain",
@@ -31,11 +30,16 @@ def store() -> dict:
 
 def built_in(name: str) -> str | None:
     """A key of the app itself that the builder put next to it: packaging/<name>.key, which git ignores."""
-    folder = Path(sys._MEIPASS) if getattr(sys, "frozen", False) else Path(__file__).resolve().parents[2] / "packaging"
-    try:
-        return (folder / f"{name}.key").read_text(encoding="utf-8-sig").strip() or None
-    except (OSError, UnicodeDecodeError):
-        return None
+    root = app_root()
+    folders = (root / "bin", root) if root is not None else (Path(__file__).resolve().parents[2] / "packaging",)
+    for folder in folders:
+        try:
+            key = (folder / f"{name}.key").read_text(encoding="utf-8-sig").strip()
+            if key:
+                return key
+        except (OSError, UnicodeDecodeError):
+            continue
+    return None
 
 
 def get_secret(service: str, name: str) -> str | None:

@@ -39,7 +39,7 @@ class _Pending:
 
 
 def is_free(path: str) -> bool:
-    """False while another program has the file open (Windows only; other systems cannot tell)."""
+    """False while a writer or an exclusive reader has the file open (Windows only; other systems cannot tell)."""
     if sys.platform != "win32":
         return True
     import ctypes
@@ -49,8 +49,8 @@ def is_free(path: str) -> bool:
                                      wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
     kernel32.CreateFileW.restype = wintypes.HANDLE
     kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
-    # Read access, shared with nobody: fails if anyone else has it open.
-    handle = kernel32.CreateFileW(path, 0x80000000, 0, None, 3, 0x80, None)
+    # Share with other readers, but exclude active writers.
+    handle = kernel32.CreateFileW(path, 0x80000000, 1, None, 3, 0x80, None)
     if handle in (None, wintypes.HANDLE(-1).value):
         return False
     kernel32.CloseHandle(handle)
@@ -110,7 +110,8 @@ class Watcher:
         """A file may be new. It is checked again once it has settled."""
         if paths.is_video(path) and not paths.looks_incomplete(path) and not os.path.basename(path).startswith("."):
             with self._lock:
-                self._pending.setdefault(path, _Pending(library_id))
+                old = self._pending.get(path)
+                self._pending[path] = _Pending(library_id, announced=bool(old and old.announced))
 
     def announce(self, path: str) -> str | None:
         """Radarr or Sonarr imported this file. Returns why it cannot be used, or None."""
@@ -120,10 +121,11 @@ class Watcher:
             return "it is not in one of the libraries"
         if not paths.is_video(path):
             return "it is not a video file"
-        if not os.path.isfile(path):
+        path = pathmap.under_root(path, lib["root_path"])
+        if not path or not os.path.isfile(path):
             return f"there is no file at {path}"
         with self._lock:
-            self._pending.setdefault(path, _Pending(lib["id"])).announced = True
+            self._pending[path] = _Pending(lib["id"], announced=True)
         return None
 
     def rescan_soon(self, library_id: int) -> None:
@@ -144,15 +146,25 @@ class Watcher:
             if self._clock() >= self._next_scan.get(lib["id"], float("-inf")):
                 self._rescan(lib)
         for r in self.db.query("SELECT path, library_id FROM media_files WHERE arrived=1 AND missing=0"):
-            self.add(r["library_id"], r["path"])
+            with self._lock:
+                self._pending.setdefault(r["path"], _Pending(r["library_id"]))
         with self._lock:
             items = list(self._pending.items())
         for path, p in items:
             if self._stop.is_set():
                 return
-            if p.library_id not in libs or self._settle(libs[p.library_id], path, p):
+            try:
+                done = p.library_id not in libs or self._settle(libs[p.library_id], path, p)
+            except Exception as e:
+                self.db.event("warning", "watcher", f"Could not process {path}: {e}"[:500])
+                done = True
+            if done:
                 with self._lock:
+                    if self._pending.get(path) is not p:
+                        continue
                     self._pending.pop(path, None)
+                self.db.execute("UPDATE media_files SET arrived=0 WHERE library_id=? AND path=? AND arrived=1",
+                                (p.library_id, path))
 
     def _sync_watches(self, watched: dict[int, dict]) -> None:
         if not self._observer:
@@ -192,7 +204,11 @@ class Watcher:
 
     def _rescan_seconds(self) -> float:
         r = self.db.one("SELECT value FROM settings WHERE key='watch_rescan_minutes'")
-        return 60.0 * (int(r["value"]) if r else DEFAULT_RESCAN_MINUTES)
+        try:
+            minutes = int(r["value"]) if r else DEFAULT_RESCAN_MINUTES
+        except (ValueError, TypeError):
+            minutes = DEFAULT_RESCAN_MINUTES
+        return 60.0 * (minutes if 1 <= minutes <= 1440 else DEFAULT_RESCAN_MINUTES)
 
     def _settle(self, lib: dict, path: str, p: _Pending) -> bool:
         """Return True when the file needs no more attention."""
@@ -204,9 +220,12 @@ class Watcher:
         if (st.st_size, st.st_mtime_ns) != (p.size, p.mtime_ns):
             p.size, p.mtime_ns, p.since = st.st_size, st.st_mtime_ns, self._clock()
             return False
-        if self._clock() - p.since < lib["settle_seconds"] or not st.st_size:
+        if self._clock() - p.since < lib["settle_seconds"]:
             return False
-        media = self.db.one("SELECT * FROM media_files WHERE path=?", (path,))
+        if not st.st_size:
+            return True
+        media = self.db.one("SELECT * FROM media_files WHERE path=?" +
+                            (" COLLATE NOCASE" if os.name == "nt" else ""), (path,))
         if media and media["status"] in jobs.ACTIVE:
             return False  # a job is using it; look again when that ends
         known = media and (media["size_bytes"], media["mtime_ns"]) == (st.st_size, st.st_mtime_ns)

@@ -40,6 +40,7 @@ def safe_credentials(monkeypatch):
     def refuse(self, request):
         raise AssertionError(f"a test tried to reach {request.url.host}")
     monkeypatch.setattr(httpx.HTTPTransport, "handle_request", refuse)
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", refuse)
     yield store
     keyring.set_keyring(before)
 
